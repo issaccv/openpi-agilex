@@ -367,11 +367,12 @@ class TestPi0RtcGuidance:
         # Unweighted tail [35:, :] MUST be unaffected by guidance
         np.testing.assert_allclose(guided[:, 35:, :], unguided[:, 35:, :], atol=1e-5)
 
-    def test_jax_vjp_and_no_recompilation_if_jax_installed(self, policy_module):
+    def test_jax_vjp_and_no_recompilation_if_jax_installed(self):
         jax = pytest.importorskip("jax")
         jnp = pytest.importorskip("jax.numpy")
         if not hasattr(jax, "jit") or not hasattr(jax, "vjp"):
             pytest.skip("Real JAX is not installed in this environment")
+        from openpi.policies.policy import compute_rtc_prefix_weights
 
         trace_count = 0
         H, D = 50, 32
@@ -407,8 +408,8 @@ class TestPi0RtcGuidance:
             return x_0
 
         noise = jax.random.normal(jax.random.key(0), (1, H, D))
-        w1 = jnp.asarray(policy_module.compute_rtc_prefix_weights(H, 5, 35, 40, "exp"), dtype=jnp.float32)
-        w2 = jnp.asarray(policy_module.compute_rtc_prefix_weights(H, 8, 30, 25, "linear"), dtype=jnp.float32)
+        w1 = jnp.asarray(compute_rtc_prefix_weights(H, 5, 35, 40, "exp"), dtype=jnp.float32)
+        w2 = jnp.asarray(compute_rtc_prefix_weights(H, 8, 30, 25, "linear"), dtype=jnp.float32)
         w0 = jnp.zeros((H,), dtype=jnp.float32)
 
         out0 = sample_fn(noise, prev_chunk, w0, jnp.asarray(5.0, dtype=jnp.float32))

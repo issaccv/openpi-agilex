@@ -129,11 +129,12 @@ class Args:
     policy: Checkpoint | Default | Engine | ONNX | EngineSplit | ONNXSplit = dataclasses.field(default_factory=Default)
     
     # RTC功能支持 (not supported with Engine/ONNX/Split modes)
+    rtc_mode: str = "none"  # "none" | "inference" | "training"
     use_rtc_guidance: bool = False
-    rtc_inference_delay: int = 4
-    rtc_execute_horizon: int = 1
+    rtc_inference_delay: int = 5
+    rtc_execute_horizon: int = 15
     rtc_prefix_attention_schedule: str = "exp"
-    rtc_max_guidance_weight: float = 1.0
+    rtc_max_guidance_weight: float = 5.0
 
 
 # Default checkpoints that should be used for each environment.
@@ -274,13 +275,20 @@ def main(args: Args) -> None:
     logging.info("Creating server (host: %s, ip: %s)", hostname, local_ip)
 
     # 准备RTC配置 (not supported with Engine or ONNX mode)
+    rtc_mode = args.rtc_mode
+    if args.use_rtc_guidance and rtc_mode == "none":
+        rtc_mode = "inference"
+    if rtc_mode not in ("none", "inference", "training"):
+        raise ValueError(f"Unsupported rtc_mode: {rtc_mode!r}. Expected 'none', 'inference', or 'training'.")
+
     if isinstance(args.policy, (Engine, ONNX, EngineSplit, ONNXSplit)):
-        if args.use_rtc_guidance:
+        if rtc_mode != "none":
             logging.warning("RTC guidance is not supported with TensorRT Engine or ONNX mode. Disabling RTC.")
-            args.use_rtc_guidance = False
-    
+            rtc_mode = "none"
+
     rtc_config = {
-        "use_rtc_guidance": args.use_rtc_guidance,
+        "rtc_mode": rtc_mode,
+        "use_rtc_guidance": rtc_mode == "inference",
         "rtc_inference_delay": args.rtc_inference_delay,
         "rtc_execute_horizon": args.rtc_execute_horizon,
         "rtc_prefix_attention_schedule": args.rtc_prefix_attention_schedule,
@@ -294,9 +302,16 @@ def main(args: Args) -> None:
         metadata=policy_metadata,
         rtc_config=rtc_config,
     )
-    
-    if args.use_rtc_guidance:
-        logging.info(f"RTC enabled: delay={args.rtc_inference_delay}, weight={args.rtc_max_guidance_weight}")
+
+    if rtc_mode != "none":
+        logging.info(
+            "RTC enabled: mode=%s, delay=%d, execute_horizon=%d, schedule=%s, weight=%.2f",
+            rtc_mode,
+            args.rtc_inference_delay,
+            args.rtc_execute_horizon,
+            args.rtc_prefix_attention_schedule,
+            args.rtc_max_guidance_weight,
+        )
     
     server.serve_forever()
 

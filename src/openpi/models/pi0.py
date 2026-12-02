@@ -6,7 +6,6 @@ import flax.nnx as nnx
 import flax.nnx.bridge as nnx_bridge
 import jax
 import jax.numpy as jnp
-from jax import debug
 from typing_extensions import override
 
 from openpi.models import model as _model
@@ -516,113 +515,19 @@ class Pi0(_model.BaseModel):
         rng: at.KeyArrayLike,
         observation: _model.Observation,
         prev_action_chunk: _model.Actions,
-        inference_delay: int,
-        prefix_attention_horizon: int,
-        prefix_attention_schedule: str = "exp",
-        max_guidance_weight: float = 1.0,
-        delta_action_mask: jnp.ndarray | None = None,
-        executed_steps: int = 0,
+        prefix_weights: at.Float[at.Array, " ah"],
+        max_guidance_weight: float | at.Float[at.Array, ""] = 5.0,
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
     ) -> _model.Actions:
-        """Sample actions with real-time chunking guidance."""
-        def get_prefix_weights(
-            inference_delay: int, 
-            prefix_attention_horizon: int, 
-            constraint_steps: int, 
-            schedule: str,
-            executed_steps: int = 0
-        ) -> jnp.ndarray:
-            """Compute prefix attention weights for real-time chunking.
-            
-            Args:
-                inference_delay: Number of steps delayed in inference
-                prefix_attention_horizon: Horizon for attention prefix
-                constraint_steps: Number of steps to constrain (from Policy preprocessing)
-                schedule: Weight schedule type
-                executed_steps: Number of steps already executed (e.g., pos_lookahead_step)
-            """
-            # 调整索引以考虑已执行的步骤
-            step_indices = jnp.arange(self.action_horizon)
-            
-            # 简化权重计算：直接基于约束步数
-            # Policy层已经处理了切片，这里只需要计算权重模式
-            start = inference_delay  
-            end = jnp.minimum(prefix_attention_horizon, constraint_steps)
-            
-            if schedule == "ones":
-                w = jnp.ones(self.action_horizon)
-            elif schedule == "zeros":
-                w = (step_indices < start).astype(jnp.float32)
-            elif schedule == "linear":
-                w = jnp.where(step_indices < start, 0, 
-                     jnp.where(step_indices >= end, 0, 1))
-            elif schedule == "exp":
-                progress = (step_indices - start) / jnp.maximum(end - start, 1e-8)
-                progress = jnp.clip(progress, 0, 1)
-                denominator = jnp.maximum(jnp.expm1(1), 1e-8)
-                exp_term = jnp.clip(jnp.expm1(progress), -1e6, 1e6)
-                w = 1 - exp_term / denominator
-                w = jnp.where(step_indices < start, 0, w)
-                w = jnp.where(step_indices >= end, 0, w)
-            else:
-                raise ValueError(f"Invalid schedule: {schedule}")
-            
-            # 确保超出约束步数的权重为0（Policy层已经处理了切片）
-            w = jnp.where(step_indices >= constraint_steps, 0, w)
-            
-            # 最终的数值稳定性检查
-            w = jnp.nan_to_num(w, nan=0.0, posinf=1.0, neginf=0.0)
-            w = jnp.clip(w, 0.0, 1.0)
-            
-            # 调试打印权重信息
-            debug.print("RTC Weights Debug:")
-            debug.print("  Schedule: {}, Constraint steps: {}", schedule, constraint_steps)
-            debug.print("  Range: start={}, end={}", start, end)
-            debug.print("  Weights shape: {}", w.shape)
-            debug.print("  Active weights count: {}", jnp.sum(w > 0))
-            debug.print("  Max weight: {:.6f}, Min weight: {:.6f}", jnp.max(w), jnp.min(w))
-            debug.print("  Weights sum: {:.6f}", jnp.sum(w))
-            
-            # 完整显示所有权重值，按行显示便于阅读
-            debug.print("  === All Weights (index: value) ===")
-            debug.print("  Weights[0-9]:   {}", w[:10])
-            debug.print("  Weights[10-19]: {}", w[10:20])
-            debug.print("  Weights[20-29]: {}", w[20:30])
-            debug.print("  Weights[30-39]: {}", w[30:40])
-            debug.print("  Weights[40-49]: {}", w[40:50])
-            
-            # 显示约束区间的详细信息
-            debug.print("  === Constraint Analysis ===")
-            debug.print("  Delay steps [0-{}]: NO constraint (weights should be 0)", start-1)
-            debug.print("  Active range [{}-{}]: WITH constraint", start, end-1)
-            debug.print("  Beyond range [{}+]: NO constraint (weights should be 0)", end)
-            
-            return w
-        
+        """Sample actions with inference-time Real-Time Chunking (RTC) guidance."""
         observation = _model.preprocess_observation(None, observation, train=False)
+        # OpenPI convention: time=1.0 is noise, time=0.0 is data, dt < 0.
         dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
         noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
-        
-        # prev_action_chunk已经在策略层面处理了维度匹配和标准化
-        # 这里直接使用即可
-        
-        # 调试打印输入数据 - 现在这里只接收已经处理好的数据
-        debug.print("RTC Constraint Logic - Input:")
-        debug.print("  prev_action_chunk shape: {}", prev_action_chunk.shape)  # 应该是 [1, remaining_steps, action_dim]
-        debug.print("  executed_steps: {}, action_horizon: {}", executed_steps, self.action_horizon)
-        
-        # 直接使用预处理好的prev_action_chunk作为约束目标
-        # Policy层已经完成了：切片、Delta处理、标准化
-        prev_delta_chunk = prev_action_chunk
-        
-        # 计算实际需要约束的步数
-        constraint_steps = prev_action_chunk.shape[1]  # 从处理后的数据获取
-        debug.print("RTC Constraint: Will constrain first {} steps out of {} total steps", 
-                   constraint_steps, self.action_horizon)
 
-        # First fill KV cache with a forward pass of the prefix
+        # First fill KV cache with a forward pass of the prefix (identical to sample_actions).
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
@@ -630,94 +535,60 @@ class Pi0(_model.BaseModel):
 
         def step_with_guidance(carry):
             x_t, time = carry
-            
-            # Standard forward pass to get velocity
-            suffix_tokens, suffix_mask, suffix_ar_mask = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
-            )
-            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
-            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
 
-            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens], mask=full_attn_mask, positions=positions, kv_cache=kv_cache
-            )
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-            
-            # Add real-time chunking guidance
             def denoiser_fn(x_input):
-                """Denoiser function for computing vjp."""
-                # Re-embed suffix with x_input
-                suffix_tokens_vjp, suffix_mask_vjp, suffix_ar_mask_vjp = self.embed_suffix(
+                suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
                     observation, x_input, jnp.broadcast_to(time, batch_size)
                 )
-                suffix_attn_mask_vjp = make_attn_mask(suffix_mask_vjp, suffix_ar_mask_vjp)
-                prefix_attn_mask_vjp = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens_vjp.shape[1])
-                full_attn_mask_vjp = jnp.concatenate([prefix_attn_mask_vjp, suffix_attn_mask_vjp], axis=-1)
-                positions_vjp = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask_vjp, axis=-1) - 1
-
-                (_, suffix_out_vjp), _ = self.PaliGemma.llm(
-                    [None, suffix_tokens_vjp], mask=full_attn_mask_vjp, positions=positions_vjp, kv_cache=kv_cache
+                suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+                prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+                full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+                assert full_attn_mask.shape == (
+                    batch_size,
+                    suffix_tokens.shape[1],
+                    prefix_tokens.shape[1] + suffix_tokens.shape[1],
                 )
-                v_vjp = self.action_out_proj(suffix_out_vjp[:, -self.action_horizon :])
-                return x_input + v_vjp * (-time), v_vjp
+                positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
 
-            # Compute pseudo-inverse correction using vjp
-            x_1, vjp_fun, _ = jax.vjp(denoiser_fn, x_t, has_aux=True)
-            
-            # Compute prefix weights
-            debug.print("RTC Weights Call: Computing weights with params:")
-            debug.print("  inference_delay={}, prefix_attention_horizon={}", inference_delay, prefix_attention_horizon)
-            debug.print("  constraint_steps={}, schedule={}, executed_steps={}", constraint_steps, prefix_attention_schedule, executed_steps)
-            
-            weights = get_prefix_weights(
-                inference_delay, prefix_attention_horizon, constraint_steps, prefix_attention_schedule, executed_steps
-            )
-            
-            debug.print("RTC Weights Result: Returned weights summary:")
-            debug.print("  Shape: {}, Active count: {}, Sum: {:.6f}", weights.shape, jnp.sum(weights > 0), jnp.sum(weights))
-            
-            # Compute error with previous action chunk (已经在delta+normalize空间)
-            # 只对前constraint_steps步计算误差，其余步骤误差为0
-            error_full = prev_delta_chunk - x_1  # [batch, horizon, action_dim]
-            error = error_full * weights[None, :, None]  # 应用权重掩码
-            
-            # Compute pseudo-inverse correction
-            pinv_correction = vjp_fun(error)[0]
-            
-            # Compute guidance weight (from real-time chunking paper)
-            # 添加数值稳定性检查
-            time_clamped = jnp.clip(time, 1e-8, 1.0 - 1e-8)  # 避免除零和log(0)
-            inv_r2 = (time_clamped**2 + (1 - time_clamped) ** 2) / ((1 - time_clamped) ** 2)
-            c = jnp.nan_to_num((1 - time_clamped) / time_clamped, posinf=max_guidance_weight)
-            guidance_weight = jnp.minimum(c * inv_r2, max_guidance_weight)
-            
-            # 检查并限制guidance_weight以避免数值不稳定
-            guidance_weight = jnp.clip(guidance_weight, 0.0, max_guidance_weight)
+                (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+                    [None, suffix_tokens],
+                    mask=full_attn_mask,
+                    positions=positions,
+                    kv_cache=kv_cache,
+                    adarms_cond=[None, adarms_cond],
+                )
+                assert prefix_out is None
+                v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+                x_0_hat = x_input - time * v_t
+                return x_0_hat, v_t
+
+            # Single forward pass + VJP for pseudoinverse guidance.
+            x_0_hat, vjp_fun, v_t = jax.vjp(denoiser_fn, x_t, has_aux=True)
+
+            # Guidance weight in paper time tau = 1.0 - time (tau=0 noise -> tau=1 data).
+            tau = 1.0 - time
+            inv_r2 = (tau**2 + (1.0 - tau) ** 2) / jnp.maximum((1.0 - tau) ** 2, 1e-6)
+            c = jnp.where(tau > 1e-6, (1.0 - tau) / jnp.maximum(tau, 1e-6), max_guidance_weight)
+            guidance_weight = jnp.clip(jnp.minimum(c * inv_r2, max_guidance_weight), 0.0, max_guidance_weight)
             guidance_weight = jnp.nan_to_num(guidance_weight, nan=0.0, posinf=max_guidance_weight, neginf=0.0)
-            
-            # Apply guidance with additional numerical stability
-            correction_term = guidance_weight * pinv_correction
-            correction_term = jnp.nan_to_num(correction_term, nan=0.0)
-            v_t_guided = v_t + correction_term
-            
-            # 检查v_t_guided是否包含NaN或无穷大值
+
+            error = (prev_action_chunk - x_0_hat) * prefix_weights[None, :, None]
+            pinv_correction = vjp_fun(error)[0]
+            correction_term = jnp.nan_to_num(guidance_weight * pinv_correction, nan=0.0, posinf=0.0, neginf=0.0)
+
+            # dt < 0, so subtracting guidance_weight * pinv_correction moves x_t + dt * v_t_guided
+            # toward prev_action_chunk.
+            v_t_guided = v_t - correction_term
             v_t_guided = jnp.nan_to_num(v_t_guided, nan=0.0)
-            
+
             step_result = x_t + dt * v_t_guided
-            step_result = jnp.nan_to_num(step_result, nan=x_t)  # 如果出现NaN，保持原值
-            
+            step_result = jnp.where(jnp.isfinite(step_result), step_result, x_t)
             return step_result, time + dt
 
         def cond(carry):
             x_t, time = carry
-            # 添加最大步数限制以防止无限循环
-            return jnp.logical_and(time >= -dt / 2, time <= 1.1)  # 添加上界检查
+            # robust to floating-point error
+            return time >= -dt / 2
 
-        # 添加while_loop的最大迭代次数限制
-        x_0, final_time = jax.lax.while_loop(cond, step_with_guidance, (noise, 1.0))
-        
-        # 检查最终结果的数值稳定性
-        x_0 = jnp.nan_to_num(x_0, nan=0.0)
-        return x_0
+        x_0, _ = jax.lax.while_loop(cond, step_with_guidance, (noise, 1.0))
+        return jnp.nan_to_num(x_0, nan=0.0)

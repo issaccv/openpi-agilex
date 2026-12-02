@@ -139,12 +139,14 @@ inference_state = None
 inference_error = None
 inference_duration = None
 inference_rpc_duration = None
+inference_rtc_guided = False
+inference_rtc_delay = None
+inference_rtc_exec_horizon = None
 pre_instruction = ""
 pre_instruction_attention_vector = None
 pre_instruction_input_ids = None
 
 # RTC状态管理
-prev_action_chunk = None
 pre_instruction_attention_mask = None
 
 # RTC引导相关的全局变量
@@ -591,10 +593,15 @@ def make_policy(args):
     
     # 显示RTC配置状态 
     if args.use_rtc_guidance:
-        print(f"RTC enabled on server - delay: {args.rtc_inference_delay}, weight: {args.rtc_max_guidance_weight}")
-        print(f"RTC schedule: {args.rtc_prefix_attention_schedule}, horizon: {args.rtc_execute_horizon}")
-        print(f"RTC executed steps: {args.pos_lookahead_step}/{args.chunk_size} (only remaining {args.chunk_size - args.pos_lookahead_step} steps will be constrained)")
-        print("Note: RTC processing happens on the policy server")
+        delay_str = str(args.rtc_inference_delay) if args.rtc_inference_delay > 0 else "auto"
+        exec_str = (
+            str(args.rtc_execute_horizon)
+            if args.rtc_execute_horizon > 0
+            else f"auto (pos_lookahead_step={args.pos_lookahead_step})"
+        )
+        print(f"RTC enabled - delay: {delay_str}, execute_horizon: {exec_str}")
+        print(f"RTC ensemble_k: {args.temporal_ensemble_k}, chunk_blend_steps: {args.chunk_blend_steps}, max_joint_delta: {args.max_joint_delta}")
+        print("Note: RTC guidance runs on the policy server")
     else:
         print("RTC disabled - using standard inference")
     
@@ -602,7 +609,16 @@ def make_policy(args):
     return policy
 
 
-def inference_process(args, t, ros_operator, policy):
+def inference_process(
+    args,
+    t,
+    ros_operator,
+    policy,
+    rtc_prev_chunk=None,
+    rtc_executed_steps=0,
+    rtc_delay=None,
+    rtc_exec_horizon=None,
+):
     global inference_lock
     global inference_actions
     global inference_timestep
@@ -610,10 +626,12 @@ def inference_process(args, t, ros_operator, policy):
     global inference_error
     global inference_duration
     global inference_rpc_duration
+    global inference_rtc_guided
+    global inference_rtc_delay
+    global inference_rtc_exec_horizon
     global pre_instruction
     global pre_instruction_attention_vector
     global pre_instruction_input_ids
-    global prev_action_chunk
     global pre_instruction_attention_mask
     infer_t0 = time.perf_counter()
     with inference_lock:
@@ -766,16 +784,22 @@ def inference_process(args, t, ros_operator, policy):
     try:
         # RTC推理或标准推理
         rpc_t0 = time.perf_counter()
-        if args.use_rtc_guidance and prev_action_chunk is not None:
-            # 使用RTC引导推理
-            action_pred = policy.infer_with_rtc_guidance(observation, prev_action_chunk,
-                                                         executed_steps=args.pos_lookahead_step)
-            print(f"RTC Guided Inference: prev_chunk_shape={prev_action_chunk.shape}")
+        used_rtc_guidance = False
+        if args.use_rtc_guidance and rtc_prev_chunk is not None:
+            # 使用RTC引导推理（使用主线程传入的线程安全快照）
+            action_pred = policy.infer_with_rtc_guidance(
+                observation,
+                rtc_prev_chunk,
+                executed_steps=rtc_executed_steps,
+                inference_delay=rtc_delay,
+                execute_horizon=rtc_exec_horizon,
+            )
+            used_rtc_guidance = True
         else:
             # 标准推理
             action_pred = policy.infer(observation)
             if args.use_rtc_guidance:
-                print("RTC First Inference (no guidance)")
+                print("RTC First Inference (no guidance)", flush=True)
         rpc_dur = time.perf_counter() - rpc_t0
             
         action = action_pred['actions']
@@ -784,10 +808,6 @@ def inference_process(args, t, ros_operator, policy):
         # action = tree.map_structure(lambda x: x[:args.chunk_size, ...], action_pred)['actions']  # NOTE: has been revised to fit for the pi0 model
         # NOTE: since the actual robot gripper requires a scope [0, 0.08], we need to normalize our action output into this.
         # action = normalize_gripper_dims(action, dims=[6, 13], original_min=0.0, original_max=1.0, new_min=0.0, new_max=0.08, flip=True)
-        
-        # 更新前一次action chunk用于下次RTC推理
-        if args.use_rtc_guidance:
-            prev_action_chunk = action.copy()
 
         if args.use_arm_end_pose > 1:
             if args.use_pose6d:
@@ -827,6 +847,9 @@ def inference_process(args, t, ros_operator, policy):
             inference_state = robot_state[0, 0].copy()
             inference_duration = infer_dur
             inference_rpc_duration = rpc_dur
+            inference_rtc_guided = used_rtc_guidance
+            inference_rtc_delay = rtc_delay
+            inference_rtc_exec_horizon = rtc_exec_horizon
     except Exception as exc:
         traceback.print_exc()
         with inference_lock:
@@ -984,6 +1007,9 @@ class RosOperator(Node):
         global inference_error
         global inference_duration
         global inference_rpc_duration
+        global inference_rtc_guided
+        global inference_rtc_delay
+        global inference_rtc_exec_horizon
         global inference_thread
         global pre_instruction_attention_vector
         # instruction = np.load(self.args.lang_embeddings_path, allow_pickle=True).item()
@@ -1031,6 +1057,16 @@ class RosOperator(Node):
                 blend_total = max(0, int(self.args.chunk_blend_steps))
                 max_chunks = max(1, int(self.args.temporal_ensemble_max_chunks))
                 ensemble_k = float(self.args.temporal_ensemble_k)
+                if self.args.use_rtc_guidance:
+                    if not getattr(self.args, "chunk_blend_steps_explicit", False):
+                        blend_total = 0
+                    if not getattr(self.args, "temporal_ensemble_k_explicit", False):
+                        ensemble_k = -1.0
+                    print(
+                        f"[RTC] Active mode: ensemble_k={ensemble_k}, blend={blend_total}, "
+                        f"max_joint_delta={self.args.max_joint_delta}",
+                        flush=True,
+                    )
                 ema_infer_s = 0.25
                 chunk_count = 0
                 ctrl_freq = max(float(self.args.ctrl_freq), 1.0)
@@ -1059,8 +1095,37 @@ class RosOperator(Node):
                             trigger_t = max(chunk_applied_t, target_switch_t - lead_steps)
                             need_trigger = (t >= trigger_t)
                         if inference_thread is None and need_trigger and self.check_frame():
-                            inference_thread = threading.Thread(target=inference_process,
-                                                                args=(self.args, t, self, policy))
+                            if all_actions is not None and self.args.use_rtc_guidance:
+                                rtc_prev_chunk = all_actions[0].copy()
+                                rtc_executed_steps = max(0, int(t - t_start))
+                                rtc_delay = (
+                                    self.args.rtc_inference_delay
+                                    if self.args.rtc_inference_delay > 0
+                                    else max(1, math.ceil(ema_infer_s * ctrl_freq))
+                                )
+                                rtc_exec_horizon = (
+                                    self.args.rtc_execute_horizon
+                                    if self.args.rtc_execute_horizon > 0
+                                    else self.args.pos_lookahead_step
+                                )
+                            else:
+                                rtc_prev_chunk = None
+                                rtc_executed_steps = 0
+                                rtc_delay = None
+                                rtc_exec_horizon = None
+                            inference_thread = threading.Thread(
+                                target=inference_process,
+                                args=(
+                                    self.args,
+                                    t,
+                                    self,
+                                    policy,
+                                    rtc_prev_chunk,
+                                    rtc_executed_steps,
+                                    rtc_delay,
+                                    rtc_exec_horizon,
+                                ),
+                            )
                             inference_thread.start()
 
                         if inference_thread is not None and (not inference_thread.is_alive() or t >= max_t):
@@ -1076,6 +1141,9 @@ class RosOperator(Node):
                                 new_state = inference_state
                                 infer_dur_s = inference_duration
                                 rpc_dur_s = inference_rpc_duration
+                                used_rtc = inference_rtc_guided
+                                used_rtc_delay = inference_rtc_delay
+                                used_rtc_exec = inference_rtc_exec_horizon
                             if err is not None or new_actions is None or new_t_start is None:
                                 print(f"[ERROR] Inference failed ({err}); shutting down cleanly without publishing control commands.", flush=True)
                                 if rclpy.ok():
@@ -1100,14 +1168,21 @@ class RosOperator(Node):
                                 max_t = t_start + eff_chunk_size
                                 is_new_action = True
                                 chunk_count += 1
+                                if self.args.use_rtc_guidance:
+                                    rtc_guidance_stats['total_chunks'] += 1
+                                    if used_rtc:
+                                        rtc_guidance_stats['guided_chunks'] += 1
                                 if chunk_count > 1 and infer_dur_s is not None and 0.01 <= infer_dur_s <= 2.0:
                                     ema_infer_s = 0.7 * ema_infer_s + 0.3 * infer_dur_s
                                 infer_ms = infer_dur_s * 1000.0 if infer_dur_s is not None else -1.0
                                 rpc_ms = rpc_dur_s * 1000.0 if rpc_dur_s is not None else -1.0
+                                rtc_log = ""
+                                if self.args.use_rtc_guidance:
+                                    rtc_log = f" rtc_d={used_rtc_delay} rtc_exec={used_rtc_exec}"
                                 print(
                                     f"[ASYNC] chunk#{chunk_count} t={t} t_start={t_start} offset={t - t_start} "
                                     f"infer={infer_ms:.1f}ms rpc={rpc_ms:.1f}ms wait={wait_ms:.1f}ms lead={lead_steps} "
-                                    f"max_jump={max_jump:.3f}rad({jump_joint}) ens={len(chunk_history)}",
+                                    f"max_jump={max_jump:.3f}rad({jump_joint}) ens={len(chunk_history)}{rtc_log}",
                                     flush=True,
                                 )
                     else:
@@ -1118,12 +1193,40 @@ class RosOperator(Node):
                             or t >= chunk_applied_t + self.args.pos_lookahead_step
                         )
                         if need_sync and self.check_frame():
-                            inference_process(self.args, t, self, policy)
+                            if all_actions is not None and self.args.use_rtc_guidance:
+                                rtc_prev_chunk = all_actions[0].copy()
+                                rtc_executed_steps = max(0, int(t - t_start))
+                                rtc_delay = (
+                                    self.args.rtc_inference_delay
+                                    if self.args.rtc_inference_delay > 0
+                                    else max(1, math.ceil(ema_infer_s * ctrl_freq))
+                                )
+                                rtc_exec_horizon = (
+                                    self.args.rtc_execute_horizon
+                                    if self.args.rtc_execute_horizon > 0
+                                    else self.args.pos_lookahead_step
+                                )
+                            else:
+                                rtc_prev_chunk = None
+                                rtc_executed_steps = 0
+                                rtc_delay = None
+                                rtc_exec_horizon = None
+                            inference_process(
+                                self.args,
+                                t,
+                                self,
+                                policy,
+                                rtc_prev_chunk,
+                                rtc_executed_steps,
+                                rtc_delay,
+                                rtc_exec_horizon,
+                            )
                             with inference_lock:
                                 err = inference_error
                                 new_actions = inference_actions
                                 new_t_start = inference_timestep
                                 new_state = inference_state
+                                used_rtc = inference_rtc_guided
                             if err is not None or new_actions is None or new_t_start is None:
                                 print(f"[ERROR] Inference failed ({err}); shutting down cleanly without publishing control commands.", flush=True)
                                 if rclpy.ok():
@@ -1140,6 +1243,10 @@ class RosOperator(Node):
                             max_t = t_start + eff_chunk_size
                             is_new_action = True
                             chunk_count += 1
+                            if self.args.use_rtc_guidance:
+                                rtc_guidance_stats['total_chunks'] += 1
+                                if used_rtc:
+                                    rtc_guidance_stats['guided_chunks'] += 1
                     if all_actions is None or t >= max_t:
                         if self.args.dry_run:
                             time.sleep(0.05)
@@ -1196,6 +1303,8 @@ class RosOperator(Node):
                     print("t:", t)
                     t += 1
                 if self.args.dry_run:
+                    if self.args.use_rtc_guidance:
+                        print_rtc_guidance_summary()
                     print(f"[DRY-RUN] Reached max_publish_step={self.args.max_publish_step}, shutting down cleanly.")
                     if rclpy.ok():
                         rclpy.shutdown()
@@ -1831,7 +1940,7 @@ class RosOperator(Node):
         self.inference_status = status
 
 
-def get_arguments():
+def get_arguments(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--max_publish_step', action='store', type=int, help='max_publish_step', default=10000,
                         required=False)
@@ -1848,10 +1957,10 @@ def get_arguments():
     #                     help='Path to the pre-encoded language instruction embeddings')
 
     # RTC引导相关参数
-    parser.add_argument('--use_rtc_guidance', action='store', type=bool, default=False, help='Use Real-Time Chunking guidance')
-    parser.add_argument('--rtc_inference_delay', action='store', type=int, default=4, help='RTC inference delay steps')
-    parser.add_argument('--rtc_max_guidance_weight', action='store', type=float, default=1.0, help='Maximum RTC guidance weight')
-    parser.add_argument('--rtc_execute_horizon', action='store', type=int, default=1, help='RTC execute horizon')
+    parser.add_argument('--use_rtc_guidance', action='store_true', help='Use Real-Time Chunking guidance')
+    parser.add_argument('--rtc_inference_delay', action='store', type=int, default=-1, help='RTC inference delay steps (-1=auto from EMA inference time)')
+    parser.add_argument('--rtc_max_guidance_weight', action='store', type=float, default=5.0, help='Maximum RTC guidance weight')
+    parser.add_argument('--rtc_execute_horizon', action='store', type=int, default=-1, help='RTC execute horizon (-1=use pos_lookahead_step)')
     parser.add_argument('--rtc_prefix_attention_schedule', action='store', type=str, default='exp', help='RTC prefix attention schedule')
 
     # 服务器连接参数
@@ -1977,13 +2086,19 @@ def get_arguments():
     parser.add_argument('--gripper_clip_max', action='store', type=float, default=0.075, help='Maximum gripper command clamp (<=0 disables upper clamp)')
     parser.add_argument('--ctrl_freq', action='store', type=float, default=30.0, help='Target action execution rate in Hz')
     parser.add_argument('--prefetch_steps', action='store', type=int, default=-1, help='Lead steps ahead of target chunk switch to trigger next async inference (-1=auto from EMA inference time)')
-    parser.add_argument('--chunk_blend_steps', action='store', type=int, default=4, help='Steps over which to linearly blend from remaining old chunk to newly arrived chunk (0=disable)')
+    parser.add_argument('--chunk_blend_steps', action='store', type=int, default=None, help='Steps over which to linearly blend from remaining old chunk to newly arrived chunk (0=disable; defaults to 0 with --use_rtc_guidance, else 4)')
     parser.add_argument('--new_action_smooth_step', action='store', type=int, default=0, help='Optional fixed 200 Hz sub-step ramp on chunk switch (0=disable legacy 250ms crawl)')
-    parser.add_argument('--temporal_ensemble_k', action='store', type=float, default=0.12, help='Exponential decay rate for ACT-style temporal ensembling across overlapping chunks (<0 disables multi-chunk ensembling)')
+    parser.add_argument('--temporal_ensemble_k', action='store', type=float, default=None, help='Exponential decay rate for ACT-style temporal ensembling across overlapping chunks (<0 disables; defaults to -1.0 with --use_rtc_guidance, else 0.12)')
     parser.add_argument('--temporal_ensemble_max_chunks', action='store', type=int, default=3, help='Maximum number of recent overlapping chunks retained in the temporal ensemble buffer')
     parser.add_argument('--max_joint_delta', action='store', type=float, default=0.05, help='Max allowed per-step arm joint delta in radians before velocity-limited smoothing (<=0 disables moderate clamping)')
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    args.chunk_blend_steps_explicit = args.chunk_blend_steps is not None
+    args.temporal_ensemble_k_explicit = args.temporal_ensemble_k is not None
+    if args.chunk_blend_steps is None:
+        args.chunk_blend_steps = 0 if args.use_rtc_guidance else 4
+    if args.temporal_ensemble_k is None:
+        args.temporal_ensemble_k = -1.0 if args.use_rtc_guidance else 0.12
     return args
 
 

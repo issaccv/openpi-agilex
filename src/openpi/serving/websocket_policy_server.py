@@ -62,56 +62,75 @@ class WebsocketPolicyServer:
                 start_time = time.monotonic()
                 request_data = msgpack_numpy.unpackb(await websocket.recv())
                 
-                # 处理请求数据：可能包含obs、prev_action_chunk和executed_steps
+                # 处理请求数据：可能包含obs、prev_action_chunk、executed_steps以及可选的inference_delay和execute_horizon
                 if isinstance(request_data, dict) and "obs" in request_data:
                     obs = request_data["obs"]
                     prev_action_chunk = request_data.get("prev_action_chunk", None)
                     executed_steps = request_data.get("executed_steps", 0)
+                    req_inference_delay = request_data.get("inference_delay", None)
+                    req_execute_horizon = request_data.get("execute_horizon", None)
                 else:
                     # 向后兼容：直接是observation
                     obs = request_data
                     prev_action_chunk = None
                     executed_steps = 0
+                    req_inference_delay = None
+                    req_execute_horizon = None
 
                 infer_time = time.monotonic()
-                
+
+                rtc_mode = self._rtc_config.get(
+                    "rtc_mode",
+                    "inference" if self._rtc_config.get("use_rtc_guidance", False) else "none",
+                )
+
                 # RTC推理或标准推理
-                if self._rtc_config.get("use_rtc_guidance", False) and prev_action_chunk is not None:
+                if rtc_mode == "inference" and prev_action_chunk is not None:
                     # 使用RTC引导推理
-                    if hasattr(self._policy, 'infer_with_rtc_guidance'):
-                        # 创建delta action mask（ALOHA双臂：前6维和后6维是关节，中间2维是夹爪）
-                        import numpy as np
-                        from openpi.transforms import make_bool_mask
-                        delta_action_mask = make_bool_mask(6, -1, 6, -1)
-                        
-                        # 计算RTC参数
-                        inference_delay = self._rtc_config.get("rtc_inference_delay", 4)
-                        action_horizon = getattr(self._policy._model, 'action_horizon', 8)
-                        prefix_attention_horizon = action_horizon - self._rtc_config.get("rtc_execute_horizon", 1)
-                        prefix_attention_schedule = self._rtc_config.get("rtc_prefix_attention_schedule", "exp")
-                        max_guidance_weight = self._rtc_config.get("rtc_max_guidance_weight", 1.0)
-                        
-                        # 调用策略的RTC推理，参数顺序与模型函数签名保持一致
-                        action = self._policy.infer_with_rtc_guidance(
-                            obs,                          # dict: 观测数据
-                            prev_action_chunk,            # np.ndarray: 前一次动作序列
-                            inference_delay,              # int: 推理延迟步数
-                            prefix_attention_horizon,     # int: 前缀注意力范围
-                            prefix_attention_schedule,    # str: 注意力调度方式
-                            max_guidance_weight,          # float: 最大引导权重
-                            delta_action_mask,            # np.ndarray|None: 增量动作掩码
-                            executed_steps                # int: 已执行步数
+                    if hasattr(self._policy, "infer_with_rtc_guidance"):
+                        inference_delay = (
+                            req_inference_delay
+                            if req_inference_delay is not None
+                            else self._rtc_config.get("rtc_inference_delay", 5)
                         )
-                        logger.info(f"RTC Guided Inference: delay={inference_delay}, horizon={prefix_attention_horizon}")
+                        execute_horizon = (
+                            req_execute_horizon
+                            if req_execute_horizon is not None
+                            else self._rtc_config.get("rtc_execute_horizon", 15)
+                        )
+                        action_horizon = getattr(getattr(self._policy, "_model", None), "action_horizon", 50)
+                        prefix_attention_horizon = max(inference_delay, action_horizon - execute_horizon)
+                        prefix_attention_schedule = self._rtc_config.get("rtc_prefix_attention_schedule", "exp")
+                        max_guidance_weight = self._rtc_config.get("rtc_max_guidance_weight", 5.0)
+
+                        action = self._policy.infer_with_rtc_guidance(
+                            obs=obs,
+                            prev_action_chunk=prev_action_chunk,
+                            inference_delay=inference_delay,
+                            prefix_attention_horizon=prefix_attention_horizon,
+                            prefix_attention_schedule=prefix_attention_schedule,
+                            max_guidance_weight=max_guidance_weight,
+                            executed_steps=executed_steps,
+                        )
+                        logger.info(
+                            "RTC Guided Inference: delay=%s, exec_horizon=%s, prefix_horizon=%s, executed_steps=%s",
+                            inference_delay,
+                            execute_horizon,
+                            prefix_attention_horizon,
+                            executed_steps,
+                        )
                     else:
                         action = self._policy.infer(obs)
                         logger.warning("Policy does not support RTC guidance, falling back to standard inference")
+                elif rtc_mode == "training":
+                    logger.warning(
+                        "Training-time RTC (rtc_mode='training') is not yet enabled (Phase 2); falling back to standard inference"
+                    )
+                    action = self._policy.infer(obs)
                 else:
                     # 标准推理
-                    start_time = time.time()
                     action = self._policy.infer(obs)
-                    print("time:", time.time() - start_time)
-                    if self._rtc_config.get("use_rtc_guidance", False) and prev_action_chunk is None:
+                    if rtc_mode == "inference" and prev_action_chunk is None:
                         logger.info("RTC First Inference (no guidance)")
                 
                 infer_time = time.monotonic() - infer_time

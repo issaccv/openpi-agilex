@@ -55,13 +55,24 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
             raise RuntimeError(f"Error in inference server:\n{response}")
         return msgpack_numpy.unpackb(response)
     
-    def infer_with_rtc_guidance(self, obs: Dict, prev_action_chunk, executed_steps: int = 0) -> Dict:  # noqa: UP006
+    def infer_with_rtc_guidance(
+        self,
+        obs: Dict,
+        prev_action_chunk,
+        executed_steps: int = 0,
+        inference_delay: Optional[int] = None,
+        execute_horizon: Optional[int] = None,
+    ) -> Dict:  # noqa: UP006
         """Infer with previous action chunk for RTC support."""
         request_data = {
             "obs": obs,
             "prev_action_chunk": prev_action_chunk,
-            "executed_steps": executed_steps
+            "executed_steps": executed_steps,
         }
+        if inference_delay is not None:
+            request_data["inference_delay"] = inference_delay
+        if execute_horizon is not None:
+            request_data["execute_horizon"] = execute_horizon
         data = self._packer.pack(request_data)
         self._ws.send(data)
         response = self._ws.recv()

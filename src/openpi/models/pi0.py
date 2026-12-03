@@ -48,20 +48,15 @@ def make_attn_mask(input_mask, mask_ar):
 
 @at.typecheck
 def posemb_sincos(
-    pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
-) -> at.Float[at.Array, "b {embedding_dim}"]:
+    pos: at.Real[at.Array, "..."], embedding_dim: int, min_period: float, max_period: float
+) -> at.Float[at.Array, "... {embedding_dim}"]:
     """Computes sine-cosine positional embedding vectors for scalar positions."""
     if embedding_dim % 2 != 0:
         raise ValueError(f"embedding_dim ({embedding_dim}) must be divisible by 2")
 
     fraction = jnp.linspace(0.0, 1.0, embedding_dim // 2)
     period = min_period * (max_period / min_period) ** fraction
-    sinusoid_input = jnp.einsum(
-        "i,j->ij",
-        pos,
-        1.0 / period * 2 * jnp.pi,
-        precision=jax.lax.Precision.HIGHEST,
-    )
+    sinusoid_input = pos[..., None].astype(jnp.float32) * (1.0 / period * 2 * jnp.pi)
     return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
 
 
@@ -348,12 +343,15 @@ class Pi0(_model.BaseModel):
 
     @at.typecheck
     def embed_suffix(
-        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+        self,
+        obs: _model.Observation,
+        noisy_actions: _model.Actions,
+        timestep: at.Float[at.Array, " b"] | at.Float[at.Array, "b ah"],
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
         at.Bool[at.Array, " s"],
-        at.Float[at.Array, "b emb"] | None,
+        at.Float[at.Array, "b emb"] | at.Float[at.Array, "b s emb"] | None,
     ]:
         input_mask = []
         ar_mask = []
@@ -401,7 +399,10 @@ class Pi0(_model.BaseModel):
             adarms_cond = time_emb
         else:
             # mix timestep + action information using an MLP (no adaRMS)
-            time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
+            if time_emb.ndim == 2:
+                time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
+            else:
+                time_tokens = time_emb
             action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
             action_time_tokens = self.action_time_mlp_in(action_time_tokens)
             action_time_tokens = nnx.swish(action_time_tokens)
@@ -421,19 +422,45 @@ class Pi0(_model.BaseModel):
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
-        preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
+        rtc_training = bool(getattr(self.config, "rtc_training", False))
+        if rtc_training:
+            preprocess_rng, noise_rng, time_rng, delay_rng, zero_rng, prefix_noise_rng = jax.random.split(rng, 6)
+        else:
+            preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
+
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
         time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
         time_expanded = time[..., None, None]
-        x_t = time_expanded * noise + (1 - time_expanded) * actions
+        noisy_actions = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
+
+        if rtc_training:
+            is_zero = jax.random.bernoulli(zero_rng, p=self.config.rtc_zero_delay_prob, shape=batch_shape)
+            sampled_delay = jax.random.randint(
+                delay_rng, shape=batch_shape, minval=1, maxval=self.config.rtc_max_delay + 1
+            )
+            delay = jnp.where(is_zero, 0, sampled_delay)
+            rtc_prefix_mask = jnp.arange(self.action_horizon) < delay[..., None]
+            token_time = jnp.where(rtc_prefix_mask, 0.0, time[..., None])
+
+            prefix_actions = actions
+            if self.config.rtc_prefix_noise_std > 0.0:
+                prefix_actions = prefix_actions + self.config.rtc_prefix_noise_std * jax.random.normal(
+                    prefix_noise_rng, actions.shape
+                )
+            x_t = jnp.where(rtc_prefix_mask[..., None], prefix_actions, noisy_actions)
+            suffix_time = token_time
+        else:
+            rtc_prefix_mask = None
+            x_t = noisy_actions
+            suffix_time = time
 
         # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
+        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, suffix_time)
         input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
         ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
         attn_mask = make_attn_mask(input_mask, ar_mask)
@@ -443,7 +470,12 @@ class Pi0(_model.BaseModel):
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-        return jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        per_step_mse = jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        if rtc_training:
+            suffix_valid_count = jnp.maximum(jnp.sum(~rtc_prefix_mask, axis=-1, keepdims=True), 1.0)
+            loss_scale = self.action_horizon / suffix_valid_count
+            return jnp.where(rtc_prefix_mask, 0.0, per_step_mse) * loss_scale
+        return per_step_mse
 
     @override
     def sample_actions(
@@ -592,3 +624,77 @@ class Pi0(_model.BaseModel):
 
         x_0, _ = jax.lax.while_loop(cond, step_with_guidance, (noise, 1.0))
         return jnp.nan_to_num(x_0, nan=0.0)
+
+    def sample_actions_with_rtc_prefix(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        prev_action_chunk: _model.Actions,
+        inference_delay: int | at.Int[at.Array, ""],
+        *,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
+    ) -> _model.Actions:
+        """Sample actions using Training-Time RTC prefix conditioning (pure forward, no VJP)."""
+        observation = _model.preprocess_observation(None, observation, train=False)
+        dt = -1.0 / num_steps
+        batch_size = observation.state.shape[0]
+        if noise is None:
+            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+
+        # Explicitly align prev_action_chunk dtype to noise.dtype (float32) to prevent
+        # bfloat16/float32 carry type mismatch inside jax.lax.while_loop.
+        prev_action_chunk = jnp.asarray(prev_action_chunk, dtype=noise.dtype)
+
+        # Keep delay as a dynamic JAX scalar (not a static arg) so XLA compiles once.
+        delay = jnp.clip(jnp.asarray(inference_delay, dtype=jnp.int32), 0, self.action_horizon)
+        rtc_prefix_mask = jnp.arange(self.action_horizon)[None, :] < delay
+
+        # First fill KV cache with a forward pass of the prefix (identical to sample_actions).
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+        positions = jnp.cumsum(prefix_mask, axis=1) - 1
+        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+
+        x_init = jnp.where(rtc_prefix_mask[..., None], prev_action_chunk, noise)
+
+        def step(carry):
+            x_t, time = carry
+            x_in = jnp.where(rtc_prefix_mask[..., None], prev_action_chunk, x_t)
+            token_time = jnp.where(
+                rtc_prefix_mask,
+                0.0,
+                jnp.broadcast_to(time, (batch_size, self.action_horizon)),
+            )
+            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+                observation, x_in, token_time
+            )
+            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+            assert full_attn_mask.shape == (
+                batch_size,
+                suffix_tokens.shape[1],
+                prefix_tokens.shape[1] + suffix_tokens.shape[1],
+            )
+            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+
+            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+                [None, suffix_tokens],
+                mask=full_attn_mask,
+                positions=positions,
+                kv_cache=kv_cache,
+                adarms_cond=[None, adarms_cond],
+            )
+            assert prefix_out is None
+            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            x_next = jnp.where(rtc_prefix_mask[..., None], prev_action_chunk, x_t + dt * v_t)
+            return x_next, time + dt
+
+        def cond(carry):
+            x_t, time = carry
+            # robust to floating-point error
+            return time >= -dt / 2
+
+        x_0, _ = jax.lax.while_loop(cond, step, (x_init, 1.0))
+        return x_0

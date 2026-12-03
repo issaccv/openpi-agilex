@@ -122,12 +122,16 @@ class Policy(BasePolicy):
             self._model.eval()
             self._sample_actions = model.sample_actions
             self._has_rtc_support = False
+            self._has_rtc_prefix_support = False
         else:
             # JAX model setup
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
             self._has_rtc_support = hasattr(model, "sample_actions_with_rtc_guidance")
             if self._has_rtc_support:
                 self._sample_actions_with_rtc = nnx_utils.module_jit(model.sample_actions_with_rtc_guidance)
+            self._has_rtc_prefix_support = hasattr(model, "sample_actions_with_rtc_prefix")
+            if self._has_rtc_prefix_support:
+                self._sample_actions_with_rtc_prefix = nnx_utils.module_jit(model.sample_actions_with_rtc_prefix)
             self._rng = rng or jax.random.key(0)
 
     @override
@@ -172,6 +176,38 @@ class Policy(BasePolicy):
         }
         return outputs
 
+    def _prepare_rtc_inputs(
+        self,
+        obs: dict,
+        prev_action_chunk: np.ndarray,
+        executed_steps: int,
+    ) -> tuple[dict, _model.Observation, Any]:
+        """Slice, tail-pad, and run `_input_transform` once for RTC prev_action_chunk."""
+        executed_steps = max(0, int(executed_steps))
+        prev_unexecuted = np.asarray(prev_action_chunk)[executed_steps:]
+        remaining_steps = prev_unexecuted.shape[0]
+        action_horizon = self._model.action_horizon
+
+        # Pad or truncate along time axis to exact action_horizon by repeating the last valid row
+        # so DeltaActions does not produce extreme outliers on the tail.
+        if remaining_steps >= action_horizon:
+            prev_padded = np.array(prev_unexecuted[:action_horizon], copy=True)
+        else:
+            pad_rows = np.repeat(prev_unexecuted[-1:], action_horizon - remaining_steps, axis=0)
+            prev_padded = np.concatenate([prev_unexecuted, pad_rows], axis=0)
+
+        if self._norm_action_dim is not None and prev_padded.shape[-1] > self._norm_action_dim:
+            prev_padded = prev_padded[..., : self._norm_action_dim]
+
+        # Copy obs, attach prev_padded as "actions", and run input transforms once.
+        inputs = jax.tree.map(lambda x: x, obs)
+        inputs["actions"] = prev_padded
+        inputs = self._input_transform(inputs)
+        prev_chunk_jax = jnp.asarray(inputs.pop("actions"), dtype=jnp.float32)[np.newaxis, ...]
+        inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
+        observation = _model.Observation.from_dict(inputs)
+        return inputs, observation, prev_chunk_jax
+
     def infer_with_rtc_guidance(
         self,
         obs: dict,
@@ -203,25 +239,7 @@ class Policy(BasePolicy):
         if remaining_steps <= 0 or float(prefix_weights.sum()) <= 0.0:
             return self.infer(obs)
 
-        # Pad or truncate along time axis to exact action_horizon by repeating the last valid row
-        # so DeltaActions does not produce extreme outliers on the zero-weighted tail.
-        if remaining_steps >= action_horizon:
-            prev_padded = np.array(prev_unexecuted[:action_horizon], copy=True)
-        else:
-            pad_rows = np.repeat(prev_unexecuted[-1:], action_horizon - remaining_steps, axis=0)
-            prev_padded = np.concatenate([prev_unexecuted, pad_rows], axis=0)
-
-        if self._norm_action_dim is not None and prev_padded.shape[-1] > self._norm_action_dim:
-            prev_padded = prev_padded[..., : self._norm_action_dim]
-
-        # Copy obs, attach prev_padded as "actions", and run input transforms once.
-        inputs = jax.tree.map(lambda x: x, obs)
-        inputs["actions"] = prev_padded
-        inputs = self._input_transform(inputs)
-        prev_chunk_jax = jnp.asarray(inputs.pop("actions"), dtype=jnp.float32)[np.newaxis, ...]
-        inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
-
-        observation = _model.Observation.from_dict(inputs)
+        inputs, observation, prev_chunk_jax = self._prepare_rtc_inputs(obs, prev_action_chunk, executed_steps)
         self._rng, sample_rng = jax.random.split(self._rng)
         rtc_sample_kwargs = (
             {"num_steps": self._sample_kwargs["num_steps"]} if "num_steps" in self._sample_kwargs else {}
@@ -269,6 +287,81 @@ class Policy(BasePolicy):
         }
         return outputs
 
+    def infer_with_rtc_prefix(
+        self,
+        obs: dict,
+        prev_action_chunk: np.ndarray,
+        inference_delay: int,
+        executed_steps: int = 0,
+    ) -> dict:
+        """Infer actions with training-time Real-Time Chunking (RTC) prefix conditioning."""
+        if not self._has_rtc_prefix_support:
+            raise ValueError("Model does not support training-time RTC prefix conditioning")
+
+        executed_steps = max(0, int(executed_steps))
+        prev_unexecuted = np.asarray(prev_action_chunk)[executed_steps:]
+        remaining_steps = prev_unexecuted.shape[0]
+        action_horizon = self._model.action_horizon
+
+        effective_delay = max(0, min(int(inference_delay), remaining_steps, action_horizon))
+        model_config = getattr(self._model, "config", None)
+        if model_config is not None and getattr(model_config, "rtc_training", False):
+            rtc_max_delay = getattr(model_config, "rtc_max_delay", None)
+            if rtc_max_delay is not None and effective_delay > rtc_max_delay:
+                logging.warning(
+                    "Requested RTC inference_delay=%d exceeds model rtc_max_delay=%d; clamping to %d",
+                    effective_delay,
+                    rtc_max_delay,
+                    rtc_max_delay,
+                )
+                effective_delay = int(rtc_max_delay)
+
+        if remaining_steps <= 0 or effective_delay <= 0:
+            return self.infer(obs)
+
+        inputs, observation, prev_chunk_jax = self._prepare_rtc_inputs(obs, prev_action_chunk, executed_steps)
+        self._rng, sample_rng = jax.random.split(self._rng)
+        rtc_sample_kwargs = (
+            {"num_steps": self._sample_kwargs["num_steps"]} if "num_steps" in self._sample_kwargs else {}
+        )
+
+        logging.debug(
+            "RTC prefix infer: requested_delay=%d, effective_delay=%d, executed=%d, remaining=%d",
+            inference_delay,
+            effective_delay,
+            executed_steps,
+            remaining_steps,
+        )
+
+        start_time = time.monotonic()
+        try:
+            actions = self._sample_actions_with_rtc_prefix(
+                sample_rng,
+                observation,
+                prev_chunk_jax,
+                jnp.asarray(effective_delay, dtype=jnp.int32),
+                **rtc_sample_kwargs,
+            )
+            if jnp.any(jnp.isnan(actions)):
+                logging.warning("RTC prefix inference produced NaN actions; falling back to standard inference")
+                actions = self._sample_actions(sample_rng, observation, **self._sample_kwargs)
+        except Exception as e:
+            logging.warning("RTC prefix inference failed (%s); falling back to standard inference", e)
+            actions = self._sample_actions(sample_rng, observation, **self._sample_kwargs)
+
+        model_time = time.monotonic() - start_time
+        outputs = {
+            "state_original": inputs["state_original"] if inputs.get("state_original") is not None else inputs["state"],
+            "state": inputs["state"],
+            "actions": actions,
+        }
+        outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
+        outputs = self._output_transform(outputs)
+        outputs["policy_timing"] = {
+            "infer_ms": model_time * 1000,
+        }
+        return outputs
+
     @property
     def metadata(self) -> dict[str, Any]:
         return self._metadata
@@ -285,10 +378,7 @@ class PolicyRecorder(_base_policy.BasePolicy):
         self._record_dir.mkdir(parents=True, exist_ok=True)
         self._record_step = 0
 
-    @override
-    def infer(self, obs: dict) -> dict:  # type: ignore[misc]
-        results = self._policy.infer(obs)
-
+    def _record(self, obs: dict, results: dict) -> None:
         data = {"inputs": obs, "outputs": results}
         data = flax.traverse_util.flatten_dict(data, sep="/")
 
@@ -296,4 +386,29 @@ class PolicyRecorder(_base_policy.BasePolicy):
         self._record_step += 1
 
         np.save(output_path, np.asarray(data))
+
+    @property
+    def _model(self) -> Any:
+        return getattr(self._policy, "_model", None)
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return getattr(self._policy, "metadata", {})
+
+    @override
+    def infer(self, obs: dict) -> dict:  # type: ignore[misc]
+        results = self._policy.infer(obs)
+        self._record(obs, results)
+        return results
+
+    def infer_with_rtc_prefix(self, *args: Any, **kwargs: Any) -> dict:
+        obs = args[0] if args else kwargs["obs"]
+        results = self._policy.infer_with_rtc_prefix(*args, **kwargs)
+        self._record(obs, results)
+        return results
+
+    def infer_with_rtc_guidance(self, *args: Any, **kwargs: Any) -> dict:
+        obs = args[0] if args else kwargs["obs"]
+        results = self._policy.infer_with_rtc_guidance(*args, **kwargs)
+        self._record(obs, results)
         return results

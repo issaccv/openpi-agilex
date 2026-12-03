@@ -122,16 +122,35 @@ class WebsocketPolicyServer:
                     else:
                         action = self._policy.infer(obs)
                         logger.warning("Policy does not support RTC guidance, falling back to standard inference")
-                elif rtc_mode == "training":
-                    logger.warning(
-                        "Training-time RTC (rtc_mode='training') is not yet enabled (Phase 2); falling back to standard inference"
-                    )
-                    action = self._policy.infer(obs)
+                elif rtc_mode == "training" and prev_action_chunk is not None:
+                    # 使用 Training-Time RTC 纯前向条件生成
+                    if hasattr(self._policy, "infer_with_rtc_prefix"):
+                        inference_delay = (
+                            req_inference_delay
+                            if req_inference_delay is not None
+                            else self._rtc_config.get("rtc_inference_delay", 5)
+                        )
+                        action = self._policy.infer_with_rtc_prefix(
+                            obs=obs,
+                            prev_action_chunk=prev_action_chunk,
+                            inference_delay=inference_delay,
+                            executed_steps=executed_steps,
+                        )
+                        logger.info(
+                            "RTC Training-Time Prefix Inference: delay=%s, executed_steps=%s",
+                            inference_delay,
+                            executed_steps,
+                        )
+                    else:
+                        action = self._policy.infer(obs)
+                        logger.warning(
+                            "Policy does not support training-time RTC prefix, falling back to standard inference"
+                        )
                 else:
                     # 标准推理
                     action = self._policy.infer(obs)
-                    if rtc_mode == "inference" and prev_action_chunk is None:
-                        logger.info("RTC First Inference (no guidance)")
+                    if rtc_mode in ("inference", "training") and prev_action_chunk is None:
+                        logger.info("RTC First Inference (mode=%s, no prefix)", rtc_mode)
                 
                 infer_time = time.monotonic() - infer_time
 

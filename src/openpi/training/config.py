@@ -1149,6 +1149,66 @@ _CONFIGS = [
         keep_period=3_000,
         wandb_enabled=False,
     ),
+    TrainConfig(
+        name="pi05_aloha_lora_16g_rtc",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m",
+            rtc_training=True,
+            rtc_max_delay=10,
+            rtc_zero_delay_prob=0.25,
+            rtc_prefix_noise_std=0.0,
+        ),
+        data=LeRobotAlohaDataConfig(
+            repo_id="/home/agilex/data_lerobot",
+            assets=AssetsConfig(asset_id="cobot_magic_local"),
+            adapt_to_pi=False,
+            use_delta_joint_actions=True,
+            default_prompt="pick",
+            base_config=DataConfig(prompt_from_task=True),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "base_0_rgb": "observation.images.front",
+                                "left_wrist_0_rgb": "observation.images.left",
+                                "right_wrist_0_rgb": "observation.images.right",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                        }
+                    )
+                ]
+            ),
+        ),
+        # Override via CLI `--weight-loader.params-path=<cobot_pick_ae_full/29999/params>` for A100 warm-start.
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/home/agilex/.cache/huggingface/hub/models--HITdongdong--pi05_magic_cobot_pick_jax_step2000/snapshots/5cceaa5c4abd33d31cab38bfb16ada365c057106/params"
+        ),
+        freeze_filter=nnx.Any(
+            nnx_utils.PathRegex(".*img/(embedding|pos_embedding|Transformer/encoderblock).*"),
+            pi0_config.Pi0Config(
+                pi05=True,
+                paligemma_variant="gemma_2b_lora",
+                action_expert_variant="gemma_300m",
+            ).get_freeze_filter(),
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=200,
+            peak_lr=2e-5,
+            decay_steps=8_000,
+            decay_lr=2e-6,
+        ),
+        ema_decay=None,
+        batch_size=16,
+        num_workers=4,
+        num_train_steps=8_000,
+        save_interval=2_000,
+        keep_period=2_000,
+        wandb_enabled=False,
+    ),
 
     TrainConfig(
         name="pi05_aloha_pose",

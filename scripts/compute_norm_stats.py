@@ -57,6 +57,7 @@ def create_torch_dataloader(
         num_workers=num_workers,
         shuffle=shuffle,
         num_batches=num_batches,
+        framework="pytorch",
     )
     return data_loader, num_batches
 
@@ -272,9 +273,18 @@ def _load_lerobot_stats(directory: pathlib.Path, repack_transform: transforms.Re
     return result
 
 
-def main(config_name: str, max_frames: int | None = None):
+def main(
+    config_name: str,
+    max_frames: int | None = None,
+    num_workers: int | None = None,
+    batch_size: int | None = None,
+    use_full_dataloader: bool = False,  # noqa: FBT001, FBT002
+):
     config = _config.get_config(config_name)
     data_config = config.data.create(config.assets_dirs, config.model)
+
+    effective_batch_size = batch_size if batch_size is not None else config.batch_size
+    effective_num_workers = num_workers if num_workers is not None else config.num_workers
 
     # Try to load existing stats from meta/stats.json
     output_path = config.assets_dirs / (data_config.asset_id or data_config.repo_id)
@@ -296,11 +306,20 @@ def main(config_name: str, max_frames: int | None = None):
 
     if data_config.rlds_data_dir is not None:
         data_loader, num_batches = create_rlds_dataloader(
-            data_config, config.model.action_horizon, config.batch_size, max_frames
+            data_config, config.model.action_horizon, effective_batch_size, max_frames
         )
     else:
+        # Both use_full_dataloader=True and False currently use the CPU-only DataLoader;
+        # the Polars Parquet fast path will be wired in when use_full_dataloader=False.
+        if use_full_dataloader:
+            print("Using full DataLoader (CPU-only).")
         data_loader, num_batches = create_torch_dataloader(
-            data_config, config.model.action_horizon, config.batch_size, config.model, config.num_workers, max_frames
+            data_config,
+            config.model.action_horizon,
+            effective_batch_size,
+            config.model,
+            effective_num_workers,
+            max_frames,
         )
 
     # Only compute stats for state and actions

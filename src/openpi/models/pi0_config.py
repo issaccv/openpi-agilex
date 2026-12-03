@@ -54,11 +54,29 @@ class Pi0Config(_model.BaseModelConfig):
     force6d_hidden_dim: int = 32  # Hidden dimension in Force6DEncoder MLP
     force6d_num_layers: int = 2  # Number of MLP layers in Force6DEncoder
 
+    # Training-time Real-Time Chunking (RTC) support
+    rtc_training: bool = False
+    rtc_max_delay: int = 10
+    rtc_zero_delay_prob: float = 0.25
+    # Optional Gaussian noise std added to prefix actions [0, d) in *normalized* action space
+    # (not raw radians). Recommended range if enabled for PD tracking gap: 0.02 - 0.05.
+    rtc_prefix_noise_std: float = 0.0
+
     def __post_init__(self):
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
             object.__setattr__(self, "discrete_state_input", self.pi05)
+        if self.rtc_training:
+            if not (1 <= self.rtc_max_delay < self.action_horizon):
+                raise ValueError(
+                    f"rtc_max_delay must satisfy 1 <= rtc_max_delay < action_horizon ({self.action_horizon}), "
+                    f"got {self.rtc_max_delay}"
+                )
+            if not (0.0 <= self.rtc_zero_delay_prob <= 1.0):
+                raise ValueError(f"rtc_zero_delay_prob must be in [0.0, 1.0], got {self.rtc_zero_delay_prob}")
+            if self.rtc_prefix_noise_std < 0.0:
+                raise ValueError(f"rtc_prefix_noise_std must be >= 0.0, got {self.rtc_prefix_noise_std}")
 
     @property
     @override

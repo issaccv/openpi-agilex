@@ -411,8 +411,6 @@ def get_camera_color(camera_names, history_num, camera_color, pad_to_1280x720=Fa
         colors = []
         for i in range(history_num):
             color = camera_color[cam_name][i]
-            color = cv2.imencode('.jpg', color)[1].tobytes()
-            color = cv2.imdecode(np.frombuffer(color, np.uint8), cv2.IMREAD_COLOR)
             if pad_to_1280x720:
                 default_width = 1280
                 default_height = 720
@@ -1063,11 +1061,12 @@ class RosOperator(Node):
                     if not getattr(self.args, "temporal_ensemble_k_explicit", False):
                         ensemble_k = -1.0
                     print(
-                        f"[RTC] Active mode: ensemble_k={ensemble_k}, blend={blend_total}, "
+                        f"[RTC] Active mode: pos_lookahead_step={self.args.pos_lookahead_step}, "
+                        f"ensemble_k={ensemble_k}, blend={blend_total}, "
                         f"max_joint_delta={self.args.max_joint_delta}",
                         flush=True,
                     )
-                ema_infer_s = 0.25
+                ema_infer_s = 0.12
                 chunk_count = 0
                 ctrl_freq = max(float(self.args.ctrl_freq), 1.0)
                 if inference_thread is not None:
@@ -1172,8 +1171,11 @@ class RosOperator(Node):
                                     rtc_guidance_stats['total_chunks'] += 1
                                     if used_rtc:
                                         rtc_guidance_stats['guided_chunks'] += 1
-                                if chunk_count > 1 and infer_dur_s is not None and 0.01 <= infer_dur_s <= 2.0:
-                                    ema_infer_s = 0.7 * ema_infer_s + 0.3 * infer_dur_s
+                                if chunk_count >= 1 and infer_dur_s is not None and 0.01 <= infer_dur_s <= 2.0:
+                                    if chunk_count == 1:
+                                        ema_infer_s = infer_dur_s
+                                    else:
+                                        ema_infer_s = 0.7 * ema_infer_s + 0.3 * infer_dur_s
                                 infer_ms = infer_dur_s * 1000.0 if infer_dur_s is not None else -1.0
                                 rpc_ms = rpc_dur_s * 1000.0 if rpc_dur_s is not None else -1.0
                                 rtc_log = ""
@@ -2065,8 +2067,9 @@ def get_arguments(argv=None):
     parser.add_argument('--aloha_inference_status_service', action='store', type=str,
                         help='aloha_inference_status_service',
                         default='/aloha/inference_status_service', required=False)
-    parser.add_argument('--pos_lookahead_step', action='store', type=int, help='pos_lookahead_step',
-                        default=50, required=False)
+    parser.add_argument('--pos_lookahead_step', action='store', type=int,
+                        help='pos_lookahead_step (defaults to 15 with --use_rtc_guidance, else 50)',
+                        default=None, required=False)
     parser.add_argument('--chunk_size', action='store', type=int, help='chunk_size',
                         default=50, required=False)
     parser.add_argument('--arm_steps_length', action='store', type=float, help='arm_steps_length',
@@ -2093,8 +2096,18 @@ def get_arguments(argv=None):
     parser.add_argument('--max_joint_delta', action='store', type=float, default=0.05, help='Max allowed per-step arm joint delta in radians before velocity-limited smoothing (<=0 disables moderate clamping)')
 
     args = parser.parse_args(argv)
+    args.pos_lookahead_step_explicit = args.pos_lookahead_step is not None
     args.chunk_blend_steps_explicit = args.chunk_blend_steps is not None
     args.temporal_ensemble_k_explicit = args.temporal_ensemble_k is not None
+    if args.pos_lookahead_step is None:
+        args.pos_lookahead_step = 15 if args.use_rtc_guidance else 50
+    if args.use_rtc_guidance and args.pos_lookahead_step >= args.chunk_size - 5:
+        print(
+            f"[WARN] --pos_lookahead_step={args.pos_lookahead_step} is large relative to "
+            f"--chunk_size={args.chunk_size} under --use_rtc_guidance; RTC requires d < s << H - d "
+            f"(recommended: 10-20).",
+            flush=True,
+        )
     if args.chunk_blend_steps is None:
         args.chunk_blend_steps = 0 if args.use_rtc_guidance else 4
     if args.temporal_ensemble_k is None:

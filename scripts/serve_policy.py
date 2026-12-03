@@ -3,9 +3,13 @@ import enum
 import logging
 import os
 import socket
+import time
 
+import numpy as np
 import tyro
 
+from openpi.policies import droid_policy as _droid_policy
+from openpi.policies import libero_policy as _libero_policy
 from openpi.policies import policy as _policy
 from openpi.policies import policy_config as _policy_config
 from openpi.serving import websocket_policy_server
@@ -136,6 +140,9 @@ class Args:
     rtc_prefix_attention_schedule: str = "exp"
     rtc_max_guidance_weight: float = 5.0
 
+    # Run startup XLA warmup before accepting websocket connections (disable with --no-warmup).
+    warmup: bool = True
+
 
 # Default checkpoints that should be used for each environment.
 DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
@@ -262,13 +269,87 @@ def create_policy(args: Args) -> _policy.Policy:
             )
 
 
+def _make_warmup_obs(env: EnvMode) -> dict:
+    """Construct a dummy observation whose dtypes/shapes match real client requests."""
+    if env in (EnvMode.ALOHA, EnvMode.ALOHA_SIM):
+        return {
+            "images": {
+                "base_0_rgb": np.zeros((3, 224, 224), dtype=np.uint8),
+                "left_wrist_0_rgb": np.zeros((3, 224, 224), dtype=np.uint8),
+                "right_wrist_0_rgb": np.zeros((3, 224, 224), dtype=np.uint8),
+            },
+            "state": np.zeros((14,), dtype=np.float32),
+            "prompt": "warmup",
+        }
+    if env == EnvMode.DROID:
+        return _droid_policy.make_droid_example()
+    if env == EnvMode.LIBERO:
+        return _libero_policy.make_libero_example()
+    raise ValueError(f"Unsupported environment mode for warmup: {env}")
+
+
+def _warmup_policy(policy: _policy.Policy, env: EnvMode, rtc_mode: str, rtc_config: dict) -> None:
+    """Pre-compile XLA graphs for standard `infer` and the active RTC path."""
+    try:
+        dummy_obs = _make_warmup_obs(env)
+        t0 = time.monotonic()
+        warmup_out = policy.infer(dummy_obs)
+        infer_ms = (time.monotonic() - t0) * 1000.0
+
+        rtc_ms: float | None = None
+        if rtc_mode == "training" and hasattr(policy, "infer_with_rtc_prefix"):
+            t1 = time.monotonic()
+            policy.infer_with_rtc_prefix(
+                dummy_obs,
+                prev_action_chunk=warmup_out["actions"],
+                inference_delay=1,
+                executed_steps=0,
+            )
+            rtc_ms = (time.monotonic() - t1) * 1000.0
+        elif rtc_mode == "inference" and hasattr(policy, "infer_with_rtc_guidance"):
+            action_horizon = getattr(getattr(policy, "_model", None), "action_horizon", 50)
+            delay = rtc_config.get("rtc_inference_delay", 5)
+            exec_horizon = rtc_config.get("rtc_execute_horizon", 15)
+            prefix_horizon = max(delay, action_horizon - exec_horizon)
+            t1 = time.monotonic()
+            policy.infer_with_rtc_guidance(
+                dummy_obs,
+                prev_action_chunk=warmup_out["actions"],
+                inference_delay=delay,
+                prefix_attention_horizon=prefix_horizon,
+                prefix_attention_schedule=rtc_config.get("rtc_prefix_attention_schedule", "exp"),
+                max_guidance_weight=rtc_config.get("rtc_max_guidance_weight", 5.0),
+                executed_steps=0,
+            )
+            rtc_ms = (time.monotonic() - t1) * 1000.0
+
+        if rtc_ms is not None:
+            logging.info(
+                "Startup XLA warmup complete (env=%s, rtc_mode=%s): infer=%.1f ms, rtc=%.1f ms",
+                env.value,
+                rtc_mode,
+                infer_ms,
+                rtc_ms,
+            )
+        else:
+            logging.info(
+                "Startup XLA warmup complete (env=%s, rtc_mode=%s): infer=%.1f ms",
+                env.value,
+                rtc_mode,
+                infer_ms,
+            )
+    except Exception as e:
+        logging.warning("Startup XLA warmup failed (%s); continuing server startup", e)
+
+
 def main(args: Args) -> None:
-    policy = create_policy(args)
-    policy_metadata = policy.metadata
+    base_policy = create_policy(args)
+    policy_metadata = base_policy.metadata
+    policy = base_policy
 
     # Record the policy's behavior.
     if args.record:
-        policy = _policy.PolicyRecorder(policy, "policy_records")
+        policy = _policy.PolicyRecorder(base_policy, "policy_records")
 
     hostname = socket.gethostname()
     local_ip = socket.gethostbyname(hostname)
@@ -281,10 +362,19 @@ def main(args: Args) -> None:
     if rtc_mode not in ("none", "inference", "training"):
         raise ValueError(f"Unsupported rtc_mode: {rtc_mode!r}. Expected 'none', 'inference', or 'training'.")
 
-    if isinstance(args.policy, (Engine, ONNX, EngineSplit, ONNXSplit)):
+    is_engine_or_onnx = isinstance(args.policy, (Engine, ONNX, EngineSplit, ONNXSplit))
+    if is_engine_or_onnx:
         if rtc_mode != "none":
             logging.warning("RTC guidance is not supported with TensorRT Engine or ONNX mode. Disabling RTC.")
             rtc_mode = "none"
+
+    if rtc_mode == "training":
+        model_config = getattr(getattr(base_policy, "_model", None), "config", None)
+        if model_config is not None and not getattr(model_config, "rtc_training", False):
+            logging.warning(
+                "rtc_mode='training' enabled, but loaded model has config.rtc_training=False. "
+                "Prefix conditioning quality may be degraded unless fine-tuned with rtc_training=True."
+            )
 
     rtc_config = {
         "rtc_mode": rtc_mode,
@@ -294,6 +384,9 @@ def main(args: Args) -> None:
         "rtc_prefix_attention_schedule": args.rtc_prefix_attention_schedule,
         "rtc_max_guidance_weight": args.rtc_max_guidance_weight,
     }
+
+    if args.warmup and not is_engine_or_onnx:
+        _warmup_policy(base_policy, args.env, rtc_mode, rtc_config)
 
     server = websocket_policy_server.WebsocketPolicyServer(
         policy=policy,
@@ -312,7 +405,7 @@ def main(args: Args) -> None:
             args.rtc_prefix_attention_schedule,
             args.rtc_max_guidance_weight,
         )
-    
+
     server.serve_forever()
 
 

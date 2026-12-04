@@ -8,24 +8,37 @@ import time
 import numpy as np
 import polars as pl
 
+ALOHA_DIM = 14
+
 
 def to_2d_array(series: pl.Series, dtype: np.dtype) -> np.ndarray:
     arr = series.to_numpy()
-    if arr.dtype == object:
+    if arr.ndim == 1 and arr.dtype == object:
         arr = np.vstack(arr)
     return np.asarray(arr, dtype=dtype)
 
 
 def compute_stats(arr: np.ndarray) -> dict[str, list[float]]:
-    # OpenPI RunningStats 使用总体标准差 (ddof=0)
-    mean = arr.mean(axis=0, dtype=np.float64)
-    std = arr.std(axis=0, ddof=0, dtype=np.float64)
-    q01, q99 = np.quantile(arr, [0.01, 0.99], axis=0)
+    d = arr.shape[1]
+    cols = [f"c{i}" for i in range(d)]
+    # 单次 Lazy 查询合并 4*D 个聚合表达式，由 Polars Rayon 线程池全并行计算并做 CSE 优化
+    res = (
+        pl.from_numpy(arr, schema=cols)
+        .lazy()
+        .select(
+            pl.all().cast(pl.Float64).mean().name.suffix("__mean"),
+            pl.all().cast(pl.Float64).std(ddof=0).name.suffix("__std"),
+            pl.all().quantile(0.01, interpolation="linear").name.suffix("__q01"),
+            pl.all().quantile(0.99, interpolation="linear").name.suffix("__q99"),
+        )
+        .collect()
+    )
+    row = res.row(0)
     return {
-        "mean": mean.tolist(),
-        "std": std.tolist(),
-        "q01": q01.tolist(),
-        "q99": q99.tolist(),
+        "mean": list(row[0:d]),
+        "std": list(row[d : 2 * d]),
+        "q01": list(row[2 * d : 3 * d]),
+        "q99": list(row[3 * d : 4 * d]),
     }
 
 
@@ -47,25 +60,32 @@ def main() -> None:
     if not parquet_files:
         raise FileNotFoundError(f"No parquet files found under {args.dataset_dir / 'data'}")
 
-    # Polars 底层 Rayon 多线程自动并行读取所有 Parquet，无需 Python 多进程
-    df = pl.read_parquet(
-        parquet_files,
-        columns=["episode_index", "observation.state", "action"],
-    )
     np_dtype = np.dtype(args.dtype)
+    pl_dtype = pl.Float32 if args.dtype == "float32" else pl.Float64
+
+    # Lazy scan: 列裁剪 + List->定长 Array + 类型转换全部下推到 Rust 侧单次 collect
+    df = (
+        pl.scan_parquet([str(p) for p in parquet_files])
+        .select(
+            pl.col("episode_index"),
+            pl.col("observation.state").cast(pl.Array(pl_dtype, ALOHA_DIM)),
+            pl.col("action").cast(pl.Array(pl_dtype, ALOHA_DIM)),
+        )
+        .collect()
+    )
     ep_ids = df["episode_index"].to_numpy()
     states = to_2d_array(df["observation.state"], np_dtype)
     actions = to_2d_array(df["action"], np_dtype)
     n_frames, dim = states.shape
 
-    # 1. state 统计（直接全量向量化）
+    # 1. state 统计（Polars Lazy 并行聚合）
     state_stats = compute_stats(states)
 
     # 2. actions 统计（按 episode 向量化构建 action_horizon 窗口 + DeltaActions）
     # make_bool_mask(6, -1, 6, -1): 关节维 True，夹爪维 (6, 13) False
     delta_mask = np.array([True] * 6 + [False] + [True] * 6 + [False], dtype=bool)
     if dim != len(delta_mask):
-        raise ValueError(f"Expected 14-dim state/action for ALOHA, got {dim}")
+        raise ValueError(f"Expected {ALOHA_DIM}-dim state/action for ALOHA, got {dim}")
 
     change_points = np.flatnonzero(ep_ids[1:] != ep_ids[:-1]) + 1
     starts = np.concatenate(([0], change_points))

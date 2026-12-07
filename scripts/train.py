@@ -174,21 +174,23 @@ def train_step(
             ),
         )
 
-    # Filter out params that aren't kernels.
-    kernel_params = nnx.state(
-        model,
-        nnx.All(
-            nnx.Param,
-            nnx.Not(nnx_utils.PathRegex(".*/(bias|scale|pos_embedding|input_embedding)")),
-            lambda _, x: x.value.ndim > 1,
-        ),
-    )
     info = {
         "loss": loss,
         "grad_norm": optax.global_norm(grads),
-        "param_norm": optax.global_norm(kernel_params),
     }
     return new_state, info
+
+
+def compute_trainable_param_norm(config: _config.TrainConfig, params: nnx.State) -> at.Array:
+    """Computes the global L2 norm of unfrozen (trainable) kernel parameters."""
+    trainable_kernel_params = params.filter(
+        nnx.All(
+            config.trainable_filter,
+            nnx.Not(nnx_utils.PathRegex(".*/(bias|scale|pos_embedding|input_embedding)")),
+            lambda _, x: x.value.ndim > 1,
+        )
+    )
+    return optax.global_norm(trainable_kernel_params)
 
 
 def main(config: _config.TrainConfig):
@@ -246,6 +248,11 @@ def main(config: _config.TrainConfig):
         out_shardings=(train_state_sharding, replicated_sharding),
         donate_argnums=(1,),
     )
+    pcompute_param_norm = jax.jit(
+        functools.partial(compute_trainable_param_norm, config),
+        in_shardings=(train_state_sharding.params,),
+        out_shardings=replicated_sharding,
+    )
 
     start_step = int(train_state.step)
     pbar = tqdm.tqdm(
@@ -263,6 +270,7 @@ def main(config: _config.TrainConfig):
         if step % config.log_interval == 0:
             stacked_infos = common_utils.stack_forest(infos)
             reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
+            reduced_info["param_norm"] = float(jax.device_get(pcompute_param_norm(train_state.params)))
             info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
             pbar.write(f"Step {step}: {info_str}")
             wandb.log(reduced_info, step=step)

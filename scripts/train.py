@@ -1,6 +1,7 @@
 import dataclasses
 import functools
 import logging
+import os
 import platform
 from typing import Any
 
@@ -193,6 +194,21 @@ def compute_trainable_param_norm(config: _config.TrainConfig, params: nnx.State)
     return optax.global_norm(trainable_kernel_params)
 
 
+def _start_profiler_server() -> bool:
+    """Starts the JAX profiler gRPC server for on-demand, non-disruptive profiling."""
+    raw_port = os.environ.get("OPENPI_PROFILER_PORT", "9999").strip().lower()
+    if raw_port in ("", "0", "none", "false", "off"):
+        return False
+    port = int(raw_port)
+    try:
+        jax.profiler.start_server(port)
+        logging.info(f"Started JAX profiler server on port {port}")
+        return True
+    except Exception as exc:
+        logging.warning(f"Failed to start JAX profiler server on port {port}: {exc}")
+        return False
+
+
 def main(config: _config.TrainConfig):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
@@ -203,6 +219,15 @@ def main(config: _config.TrainConfig):
         )
 
     jax.config.update("jax_compilation_cache_dir", str(epath.Path("~/.cache/jax").expanduser()))
+    profiler_started = _start_profiler_server()
+    try:
+        _run_train(config)
+    finally:
+        if profiler_started:
+            jax.profiler.stop_server()
+
+
+def _run_train(config: _config.TrainConfig):
 
     rng = jax.random.key(config.seed)
     train_rng, init_rng = jax.random.split(rng)

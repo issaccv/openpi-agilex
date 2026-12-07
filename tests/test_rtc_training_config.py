@@ -396,3 +396,48 @@ class TestRtcTrainingConfig:
         assert cfg.model.rtc_max_delay == 10
         assert cfg.batch_size == 16
         assert cfg.num_train_steps == 8_000
+
+    def test_pi05_aloha_a100_rtc_unfreezes_vit_and_uses_single_stage_schedule(self, config_env):
+        cfg_mod = config_env["config"]
+        pi0_config_mod = config_env["pi0_config"]
+        optimizer_mod = config_env["optimizer"]
+        weight_loaders_mod = config_env["weight_loaders"]
+
+        cfg = cfg_mod.get_config("pi05_aloha_a100_rtc")
+        lora_rtc_cfg = cfg_mod.get_config("pi05_aloha_lora_16g_rtc")
+
+        assert isinstance(cfg.model, pi0_config_mod.Pi0Config)
+        assert cfg.model.pi05 is True
+        assert cfg.model.paligemma_variant == "gemma_2b_lora"
+        assert cfg.model.action_expert_variant == "gemma_300m"
+        assert cfg.model.rtc_training is True
+        assert cfg.model.rtc_max_delay == 10
+        assert cfg.model.rtc_zero_delay_prob == 0.25
+        assert cfg.model.rtc_prefix_noise_std == 0.0
+
+        # Freeze filter matches Pi0Config.get_freeze_filter() directly (does NOT freeze SigLIP ViT)
+        expected_freeze = pi0_config_mod.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m",
+        ).get_freeze_filter()
+        assert cfg.freeze_filter == expected_freeze
+        assert cfg.freeze_filter != lora_rtc_cfg.freeze_filter
+
+        assert isinstance(cfg.weight_loader, weight_loaders_mod.CheckpointWeightLoader)
+        assert cfg.data.assets.asset_id == "cobot_magic_local"
+        assert cfg.data.adapt_to_pi is False
+        assert cfg.data.use_delta_joint_actions is True
+        assert cfg.data.repack_transforms == lora_rtc_cfg.data.repack_transforms
+
+        assert isinstance(cfg.lr_schedule, optimizer_mod.CosineDecaySchedule)
+        assert cfg.lr_schedule.warmup_steps == 300
+        assert cfg.lr_schedule.peak_lr == pytest.approx(5e-5)
+        assert cfg.lr_schedule.decay_steps == 15_000
+        assert cfg.lr_schedule.decay_lr == pytest.approx(5e-6)
+        assert cfg.ema_decay is None
+        assert cfg.batch_size == 16
+        assert cfg.num_workers == 4
+        assert cfg.num_train_steps == 15_000
+        assert cfg.save_interval == 3_000
+        assert cfg.keep_period == 3_000

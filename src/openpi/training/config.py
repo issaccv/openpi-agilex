@@ -1209,6 +1209,65 @@ _CONFIGS = [
         keep_period=2_000,
         wandb_enabled=False,
     ),
+    TrainConfig(
+        name="pi05_aloha_a100_rtc",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m",
+            rtc_training=True,
+            rtc_max_delay=10,
+            rtc_zero_delay_prob=0.25,
+            rtc_prefix_noise_std=0.0,
+        ),
+        data=LeRobotAlohaDataConfig(
+            repo_id="/mnt/data1/zhouquan/data",
+            assets=AssetsConfig(asset_id="cobot_magic_local"),
+            adapt_to_pi=False,
+            use_delta_joint_actions=True,
+            default_prompt="pick",
+            base_config=DataConfig(prompt_from_task=True),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "base_0_rgb": "observation.images.front",
+                                "left_wrist_0_rgb": "observation.images.left",
+                                "right_wrist_0_rgb": "observation.images.right",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                        }
+                    )
+                ]
+            ),
+        ),
+        # Override via CLI `--weight-loader.params-path=<pi05_base_or_step2000_params>` on A100.
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        # A100 40GB+ single-stage RTC config: unfreeze SigLIP ViT (no `.*img/...` freeze),
+        # train ViT + PaliGemma LoRA + full Action Expert.
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m",
+        ).get_freeze_filter(),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=300,
+            peak_lr=5e-5,
+            decay_steps=15_000,
+            decay_lr=5e-6,
+        ),
+        ema_decay=None,
+        batch_size=16,
+        num_workers=4,
+        num_train_steps=15_000,
+        save_interval=3_000,
+        keep_period=3_000,
+        wandb_enabled=False,
+    ),
 
     TrainConfig(
         name="pi05_aloha_pose",

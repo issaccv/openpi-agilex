@@ -48,11 +48,11 @@ PI0_PATH = REPO_ROOT / "src" / "openpi" / "models" / "pi0.py"
 # ---------------------------------------------------------------------------
 
 
-def _load_module_from_path(name: str, path: Path) -> types.ModuleType:
+def _load_module_from_path(name: str, path: Path, monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
+    monkeypatch.setitem(sys.modules, name, mod)
     spec.loader.exec_module(mod)
     return mod
 
@@ -400,11 +400,11 @@ def _install_model_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         monkeypatch.setitem(sys.modules, name, mod)
 
     # Load actual gemma.py, pi0_config.py, and pi0.py modules on top of stubs
-    gemma_mod = _load_module_from_path("openpi.models.gemma", GEMMA_PATH)
+    gemma_mod = _load_module_from_path("openpi.models.gemma", GEMMA_PATH, monkeypatch)
     models_mod.gemma = gemma_mod
-    pi0_config_mod = _load_module_from_path("openpi.models.pi0_config", PI0_CONFIG_PATH)
+    pi0_config_mod = _load_module_from_path("openpi.models.pi0_config", PI0_CONFIG_PATH, monkeypatch)
     models_mod.pi0_config = pi0_config_mod
-    pi0_mod = _load_module_from_path("openpi.models.pi0", PI0_PATH)
+    pi0_mod = _load_module_from_path("openpi.models.pi0", PI0_PATH, monkeypatch)
     models_mod.pi0 = pi0_mod
 
     return {

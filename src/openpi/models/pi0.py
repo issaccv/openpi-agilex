@@ -241,19 +241,46 @@ class Pi0(_model.BaseModel):
         tokens = []
 
         # 1) embed RGB images (only from obs.images)
-        for name, img in obs.images.items():
-            image_tokens, _ = self.PaliGemma.img(img, train=False)
-
-            tokens.append(image_tokens)
-            input_mask.append(
-                einops.repeat(
-                    obs.image_masks[name],
-                    "b -> b s",
-                    s=image_tokens.shape[1],
-                )
+        # Batch homogeneous camera views into a single SigLIP forward pass to increase
+        # GEMM tile parallelism (SMOCC / TENSO) while preserving FSDP batch sharding.
+        image_items = list(obs.images.items())
+        if len(image_items) > 1 and all(
+            img.shape == image_items[0][1].shape and img.dtype == image_items[0][1].dtype
+            for _, img in image_items[1:]
+        ):
+            stacked_imgs = jnp.stack([img for _, img in image_items], axis=1)
+            batch_size, num_cams, *img_dims = stacked_imgs.shape
+            batched_tokens, _ = self.PaliGemma.img(
+                jnp.reshape(stacked_imgs, (batch_size * num_cams, *img_dims)),
+                train=False,
             )
+            num_tokens_per_img = batched_tokens.shape[1]
+            emb_dim = batched_tokens.shape[2]
+            tokens.append(jnp.reshape(batched_tokens, (batch_size, num_cams * num_tokens_per_img, emb_dim)))
+            for name, _ in image_items:
+                input_mask.append(
+                    einops.repeat(
+                        obs.image_masks[name],
+                        "b -> b s",
+                        s=num_tokens_per_img,
+                    )
+                )
             # image tokens attend to each other
-            ar_mask += [False] * image_tokens.shape[1]
+            ar_mask += [False] * (num_cams * num_tokens_per_img)
+        else:
+            for name, img in image_items:
+                image_tokens, _ = self.PaliGemma.img(img, train=False)
+
+                tokens.append(image_tokens)
+                input_mask.append(
+                    einops.repeat(
+                        obs.image_masks[name],
+                        "b -> b s",
+                        s=image_tokens.shape[1],
+                    )
+                )
+                # image tokens attend to each other
+                ar_mask += [False] * image_tokens.shape[1]
 
         # 2) embed depth images (only from obs.depths, not from images)
         if self.depth_encoder is not None:

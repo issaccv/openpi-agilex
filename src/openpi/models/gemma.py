@@ -27,9 +27,9 @@ We follow this einsum axis naming convention:
 
 from collections.abc import Sequence
 import dataclasses
+import os
 from typing import Literal, TypeAlias
 
-import einops
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
@@ -203,8 +203,6 @@ class Attention(nn.Module):
         q, k, v = (jnp.concatenate(y, axis=1) for y in zip(*qkvs, strict=True))
 
         q = _apply_rope(q, positions=positions)
-        q *= self.configs[0].head_dim ** -0.5
-
         k = _apply_rope(k, positions=positions)
 
         # should still be half-precision here (if input was half-precision)
@@ -215,22 +213,28 @@ class Attention(nn.Module):
             k = jnp.concatenate([cache_k, k], axis=1)
             v = jnp.concatenate([cache_v, v], axis=1)
 
-        q = einops.rearrange(q, "B T (K G) H -> B T K G H", K=self.configs[0].num_kv_heads)
-        logits = jnp.einsum("BTKGH,BSKH->BKGTS", q, k, preferred_element_type=jnp.float32)
-
         if attn_mask.shape != (q.shape[0], 1, q.shape[1], k.shape[1]):
             raise ValueError(
                 f"Attention mask with shape {attn_mask.shape} but shapes for q and k are: {q.shape} and {k.shape}"
             )
 
-        # big_neg = jnp.finfo(logits.dtype).min
-        big_neg = -2.3819763e38  # See gemma/modules.py
-        masked_logits = jnp.where(attn_mask[:, :, None, :, :], logits, big_neg)
+        # Guard against all-False mask rows (e.g. padded prompt queries): cuDNN FlashAttention
+        # backward produces NaN gradients when a query row has zero attended keys (logsumexp = -inf).
+        # Attending padded queries to key 0 keeps gradients finite while valid queries never attend
+        # to padded columns, preserving exact outputs and gradients for all valid tokens.
+        has_valid_key = jnp.any(attn_mask, axis=-1, keepdims=True)
+        first_key_mask = jnp.arange(k.shape[1])[None, None, None, :] == 0
+        safe_mask = jnp.where(has_valid_key, attn_mask, first_key_mask)
 
-        probs = jax.nn.softmax(masked_logits, axis=-1).astype(dtype)
-
-        encoded = jnp.einsum("BKGTS,BSKH->BTKGH", probs, v)
-        encoded = einops.rearrange(encoded, "B T K G H -> B T (K G) H")
+        encoded = jax.nn.dot_product_attention(
+            q,
+            k,
+            v,
+            mask=safe_mask,
+            scale=self.configs[0].head_dim ** -0.5,
+            implementation=_resolve_attention_implementation(q),
+        )
+        assert encoded.dtype == dtype
 
         out = []
         start = 0
@@ -421,6 +425,35 @@ class Module(nn.Module):
             jnp.zeros((1, len(self.configs), len(self.configs)), dtype=bool),
             adarms_cond=[jnp.zeros((1, c.width)) if u else None for u, c in zip(use_adarms, self.configs, strict=True)],
         )
+
+
+def _cudnn_max_head_dim() -> int:
+    """Returns cuDNN FlashAttention max supported head_dim (256 on Hopper SM 9.0+, 128 on Ampere/earlier)."""
+    try:
+        devices = jax.devices()
+        if devices and float(getattr(devices[0], "compute_capability", "0")) >= 9.0:
+            return 256
+    except Exception:
+        pass
+    return 128
+
+
+def _resolve_attention_implementation(query: at.Array) -> Literal["cudnn", "xla"]:
+    """Selects cuDNN FlashAttention on GPU for supported half-precision shapes, else XLA."""
+    override = os.environ.get("OPENPI_ATTENTION_IMPL", "auto").strip().lower()
+    if override in ("cudnn", "xla"):
+        return override  # type: ignore[return-value]
+    if override != "auto":
+        raise ValueError(f"Unsupported OPENPI_ATTENTION_IMPL={override!r}; expected 'auto', 'cudnn', or 'xla'.")
+    head_dim = query.shape[-1]
+    if (
+        jax.default_backend() == "gpu"
+        and query.dtype in (jnp.bfloat16, jnp.float16)
+        and head_dim <= _cudnn_max_head_dim()
+        and head_dim % 8 == 0
+    ):
+        return "cudnn"
+    return "xla"
 
 
 def _apply_rope(x, *, positions, max_wavelength=10_000):

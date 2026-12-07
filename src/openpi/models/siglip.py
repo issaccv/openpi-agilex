@@ -15,6 +15,8 @@
 """A refactored and simplified ViT adoptation for Pi, taken from big_vision."""
 
 from collections.abc import Sequence
+import os
+from typing import Literal
 
 import flax.linen as nn
 import jax
@@ -22,6 +24,84 @@ import jax.numpy as jnp
 import numpy as np
 
 import openpi.training.sharding as sharding
+
+
+def _cudnn_max_head_dim() -> int:
+    """Returns cuDNN FlashAttention max supported head_dim (256 on Hopper SM 9.0+, 128 on Ampere/earlier)."""
+    try:
+        devices = jax.devices()
+        if devices and float(getattr(devices[0], "compute_capability", "0")) >= 9.0:
+            return 256
+    except Exception:
+        pass
+    return 128
+
+
+def _resolve_attention_implementation(query) -> Literal["cudnn", "xla"]:
+    """Selects cuDNN FlashAttention on GPU for supported half-precision shapes, else XLA."""
+    override = os.environ.get("OPENPI_ATTENTION_IMPL", "auto").strip().lower()
+    if override in ("cudnn", "xla"):
+        return override  # type: ignore[return-value]
+    if override != "auto":
+        raise ValueError(f"Unsupported OPENPI_ATTENTION_IMPL={override!r}; expected 'auto', 'cudnn', or 'xla'.")
+    head_dim = query.shape[-1]
+    if (
+        jax.default_backend() == "gpu"
+        and query.dtype in (jnp.bfloat16, jnp.float16)
+        and head_dim <= _cudnn_max_head_dim()
+        and head_dim % 8 == 0
+    ):
+        return "cudnn"
+    return "xla"
+
+
+def _dot_product_attention(
+    query,
+    key,
+    value,
+    *,
+    bias=None,
+    mask=None,
+    broadcast_dropout: bool = True,
+    dropout_rng=None,
+    dropout_rate: float = 0.0,
+    deterministic: bool = False,
+    dtype=None,
+    precision=None,
+    module: nn.Module | None = None,
+    **kwargs,
+):
+    """Routes Flax MultiHeadDotProductAttention to jax.nn.dot_product_attention (cuDNN FlashAttention on GPU)."""
+    if (not deterministic and dropout_rate > 0.0) or module is not None or query.ndim != 4:
+        return nn.dot_product_attention(
+            query,
+            key,
+            value,
+            bias=bias,
+            mask=mask,
+            broadcast_dropout=broadcast_dropout,
+            dropout_rng=dropout_rng,
+            dropout_rate=dropout_rate,
+            deterministic=deterministic,
+            dtype=dtype,
+            precision=precision,
+            module=module,
+            **kwargs,
+        )
+    if dtype is not None:
+        query = query.astype(dtype)
+        key = key.astype(dtype)
+        value = value.astype(dtype)
+        if bias is not None:
+            bias = bias.astype(dtype)
+    return jax.nn.dot_product_attention(
+        query,
+        key,
+        value,
+        bias=bias,
+        mask=mask,
+        implementation=_resolve_attention_implementation(query),
+    )
 
 
 def posemb_sincos_2d(h, w, width, temperature=10_000.0, dtype=jnp.float32):
@@ -90,6 +170,7 @@ class Encoder1DBlock(nn.Module):
             kernel_init=nn.initializers.xavier_uniform(),
             deterministic=deterministic,
             dtype=self.dtype_mm,
+            attention_fn=_dot_product_attention,
         )(y, y)
         y = sharding.activation_sharding_constraint(y)
         y = nn.Dropout(rate=self.dropout)(y, deterministic)
@@ -178,6 +259,7 @@ class MAPHead(nn.Module):
             num_heads=self.num_heads,
             dtype=self.dtype_mm,
             kernel_init=nn.initializers.xavier_uniform(),
+            attention_fn=_dot_product_attention,
         )(probe, x)
 
         y = nn.LayerNorm(dtype=self.dtype_mm)(x)

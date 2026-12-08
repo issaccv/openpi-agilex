@@ -371,51 +371,43 @@ class Pi0(_model.BaseModel):
         ar_mask = jnp.array(ar_mask)
         return tokens, input_mask, ar_mask
 
-    @at.typecheck
-    def embed_suffix(
+    def _embed_state(self, obs: _model.Observation) -> at.Float[at.Array, "b _s emb"]:
+        # add a single state token (state does not include tactile or force6d data anymore)
+        # Tactile data is processed separately in embed_prefix as observation tokens
+        # Force6d data:
+        #   - In pi05 mode: processed in embed_prefix as observation tokens
+        #   - In non-pi05 mode: encoded and concatenated to state embedding here
+        state = obs.state
+        state_token = self.state_proj(state)[:, None, :]  # [B, 1, emb_dim]
+
+        # Process force6d data if available and encoder is enabled (non-pi05 mode only)
+        # In pi05 mode, force6d is processed in embed_prefix as observation tokens
+        if self.force6d_encoder is not None and obs.force6d is not None:
+            force6d_features = []
+            for force6d_vec in obs.force6d.values():
+                # Encode each force6d vector: [B, 6] -> [B, emb_dim]
+                encoded_force6d = self.force6d_encoder(force6d_vec, train=False)  # [B, emb_dim]
+                force6d_features.append(encoded_force6d)
+
+            # Concatenate all encoded force6d features
+            if force6d_features:
+                # Stack: [B, emb_dim] * N -> [B, N, emb_dim]
+                force6d_tokens = jnp.stack(force6d_features, axis=1)  # [B, N, emb_dim]
+                # Concatenate to state token: [B, 1, emb_dim] + [B, N, emb_dim] -> [B, 1+N, emb_dim]
+                state_token = jnp.concatenate([state_token, force6d_tokens], axis=1)
+
+        return state_token
+
+    def _embed_action_suffix(
         self,
-        obs: _model.Observation,
         noisy_actions: _model.Actions,
         timestep: at.Float[at.Array, " b"] | at.Float[at.Array, "b ah"],
+        *,
+        state_token: at.Float[at.Array, "b _s emb"] | None = None,
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
-        at.Bool[at.Array, "b s"],
-        at.Bool[at.Array, " s"],
         at.Float[at.Array, "b emb"] | at.Float[at.Array, "b s emb"] | None,
     ]:
-        input_mask = []
-        ar_mask = []
-        tokens = []
-        if not self.pi05:
-            # add a single state token (state does not include tactile or force6d data anymore)
-            # Tactile data is processed separately in embed_prefix as observation tokens
-            # Force6d data: 
-            #   - In pi05 mode: processed in embed_prefix as observation tokens
-            #   - In non-pi05 mode: encoded and concatenated to state embedding here
-            state = obs.state
-            state_token = self.state_proj(state)[:, None, :]  # [B, 1, emb_dim]
-            
-            # Process force6d data if available and encoder is enabled (non-pi05 mode only)
-            # In pi05 mode, force6d is processed in embed_prefix as observation tokens
-            if self.force6d_encoder is not None and obs.force6d is not None:
-                force6d_features = []
-                for force6d_key, force6d_vec in obs.force6d.items():
-                    # Encode each force6d vector: [B, 6] -> [B, emb_dim]
-                    encoded_force6d = self.force6d_encoder(force6d_vec, train=False)  # [B, emb_dim]
-                    force6d_features.append(encoded_force6d)
-                
-                # Concatenate all encoded force6d features
-                if force6d_features:
-                    # Stack: [B, emb_dim] * N -> [B, N, emb_dim]
-                    force6d_tokens = jnp.stack(force6d_features, axis=1)  # [B, N, emb_dim]
-                    # Concatenate to state token: [B, 1, emb_dim] + [B, N, emb_dim] -> [B, 1+N, emb_dim]
-                    state_token = jnp.concatenate([state_token, force6d_tokens], axis=1)
-            
-            tokens.append(state_token)
-            input_mask.append(jnp.ones((state_token.shape[0], state_token.shape[1]), dtype=jnp.bool_))
-            # image/language/tactile/force6d inputs do not attend to state or actions
-            ar_mask += [True] * state_token.shape[1]
-
         action_tokens = self.action_in_proj(noisy_actions)
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
@@ -439,13 +431,61 @@ class Pi0(_model.BaseModel):
             action_time_tokens = self.action_time_mlp_out(action_time_tokens)
             action_expert_tokens = action_time_tokens
             adarms_cond = None
-        tokens.append(action_expert_tokens)
-        input_mask.append(jnp.ones(action_expert_tokens.shape[:2], dtype=jnp.bool_))
-        # image/language/state inputs do not attend to action tokens
-        ar_mask += [True] + ([False] * (self.action_horizon - 1))
-        tokens = jnp.concatenate(tokens, axis=1)
-        input_mask = jnp.concatenate(input_mask, axis=1)
-        ar_mask = jnp.array(ar_mask)
+
+        if state_token is not None:
+            tokens = jnp.concatenate([state_token, action_expert_tokens], axis=1)
+        else:
+            tokens = action_expert_tokens
+        return tokens, adarms_cond
+
+    def _make_suffix_attn_mask_and_positions(
+        self,
+        prefix_mask: at.Bool[at.Array, "b p"],
+        *,
+        num_state_tokens: int = 0,
+    ) -> tuple[at.Bool[at.Array, "b s ps"], at.Int[at.Array, "b s"]]:
+        """Build loop-invariant suffix attention mask and positions once before denoising."""
+        batch_size = prefix_mask.shape[0]
+        suffix_len = num_state_tokens + self.action_horizon
+        suffix_mask = jnp.ones((batch_size, suffix_len), dtype=jnp.bool_)
+        suffix_ar_mask = jnp.array(([True] * num_state_tokens) + [True] + ([False] * (self.action_horizon - 1)))
+        # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
+        # other
+        suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+        # `prefix_attn_mask` is shape (b, suffix_len, prefix_len) indicating how the suffix tokens can attend to the
+        # prefix tokens
+        prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_len)
+        # `full_attn_mask` is shape (b, suffix_len, prefix_len + suffix_len) indicating how the suffix tokens (which
+        # generate the queries) can attend to the full prefix + suffix sequence (which generates the keys and values)
+        full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+        assert full_attn_mask.shape == (
+            batch_size,
+            suffix_len,
+            prefix_mask.shape[1] + suffix_len,
+        )
+        # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
+        positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+        return full_attn_mask, positions
+
+    @at.typecheck
+    def embed_suffix(
+        self,
+        obs: _model.Observation,
+        noisy_actions: _model.Actions,
+        timestep: at.Float[at.Array, " b"] | at.Float[at.Array, "b ah"],
+    ) -> tuple[
+        at.Float[at.Array, "b s emb"],
+        at.Bool[at.Array, "b s"],
+        at.Bool[at.Array, " s"],
+        at.Float[at.Array, "b emb"] | at.Float[at.Array, "b s emb"] | None,
+    ]:
+        state_token = None if self.pi05 else self._embed_state(obs)
+        tokens, adarms_cond = self._embed_action_suffix(noisy_actions, timestep, state_token=state_token)
+        num_state_tokens = 0 if state_token is None else state_token.shape[1]
+        input_mask = jnp.ones((tokens.shape[0], tokens.shape[1]), dtype=jnp.bool_)
+        # image/language/tactile/force6d inputs do not attend to state or actions;
+        # state inputs do not attend to action tokens
+        ar_mask = jnp.array(([True] * num_state_tokens) + [True] + ([False] * (self.action_horizon - 1)))
         return tokens, input_mask, ar_mask, adarms_cond
 
     @override
@@ -530,32 +570,25 @@ class Pi0(_model.BaseModel):
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
+        # Hoist loop-invariant suffix state token, attention mask, and positions outside the denoising loop.
+        state_token = None if self.pi05 else self._embed_state(observation)
+        full_attn_mask, suffix_positions = self._make_suffix_attn_mask_and_positions(
+            prefix_mask,
+            num_state_tokens=0 if state_token is None else state_token.shape[1],
+        )
+
         def step(carry):
             x_t, time = carry
-            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
-            )
-            # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
-            # other
-            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            # `prefix_attn_mask` is shape (b, suffix_len, prefix_len) indicating how the suffix tokens can attend to the
-            # prefix tokens
-            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            # `combined_mask` is shape (b, suffix_len, prefix_len + suffix_len) indicating how the suffix tokens (which
-            # generate the queries) can attend to the full prefix + suffix sequence (which generates the keys and values)
-            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
-            assert full_attn_mask.shape == (
-                batch_size,
-                suffix_tokens.shape[1],
-                prefix_tokens.shape[1] + suffix_tokens.shape[1],
-            )
-            # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
-            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+            timestep = jnp.broadcast_to(time, batch_size)
+            if state_token is None:
+                suffix_tokens, _, _, adarms_cond = self.embed_suffix(observation, x_t, timestep)
+            else:
+                suffix_tokens, adarms_cond = self._embed_action_suffix(x_t, timestep, state_token=state_token)
 
             (prefix_out, suffix_out), _ = self.PaliGemma.llm(
                 [None, suffix_tokens],
                 mask=full_attn_mask,
-                positions=positions,
+                positions=suffix_positions,
                 kv_cache=kv_cache,
                 adarms_cond=[None, adarms_cond],
             )
@@ -569,7 +602,13 @@ class Pi0(_model.BaseModel):
             # robust to floating-point error
             return time >= -dt / 2
 
-        x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
+        if isinstance(num_steps, int) and not isinstance(num_steps, bool):
+            x_0 = noise
+            for step_idx in range(num_steps):
+                time = jnp.asarray(1.0 + step_idx * dt, dtype=jnp.float32)
+                x_0, _ = step((x_0, time))
+        else:
+            x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
         return x_0
 
     def sample_actions_with_rtc_guidance(
@@ -595,27 +634,27 @@ class Pi0(_model.BaseModel):
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
+        # Hoist loop-invariant suffix state token, attention mask, and positions outside the denoising loop.
+        state_token = None if self.pi05 else self._embed_state(observation)
+        full_attn_mask, suffix_positions = self._make_suffix_attn_mask_and_positions(
+            prefix_mask,
+            num_state_tokens=0 if state_token is None else state_token.shape[1],
+        )
+
         def step_with_guidance(carry):
             x_t, time = carry
 
             def denoiser_fn(x_input):
-                suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                    observation, x_input, jnp.broadcast_to(time, batch_size)
-                )
-                suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-                prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-                full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
-                assert full_attn_mask.shape == (
-                    batch_size,
-                    suffix_tokens.shape[1],
-                    prefix_tokens.shape[1] + suffix_tokens.shape[1],
-                )
-                positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+                timestep = jnp.broadcast_to(time, batch_size)
+                if state_token is None:
+                    suffix_tokens, _, _, adarms_cond = self.embed_suffix(observation, x_input, timestep)
+                else:
+                    suffix_tokens, adarms_cond = self._embed_action_suffix(x_input, timestep, state_token=state_token)
 
                 (prefix_out, suffix_out), _ = self.PaliGemma.llm(
                     [None, suffix_tokens],
                     mask=full_attn_mask,
-                    positions=positions,
+                    positions=suffix_positions,
                     kv_cache=kv_cache,
                     adarms_cond=[None, adarms_cond],
                 )
@@ -686,6 +725,13 @@ class Pi0(_model.BaseModel):
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
+        # Hoist loop-invariant suffix state token, attention mask, and positions outside the denoising loop.
+        state_token = None if self.pi05 else self._embed_state(observation)
+        full_attn_mask, suffix_positions = self._make_suffix_attn_mask_and_positions(
+            prefix_mask,
+            num_state_tokens=0 if state_token is None else state_token.shape[1],
+        )
+
         x_init = jnp.where(rtc_prefix_mask[..., None], prev_action_chunk, noise)
 
         def step(carry):
@@ -696,23 +742,15 @@ class Pi0(_model.BaseModel):
                 0.0,
                 jnp.broadcast_to(time, (batch_size, self.action_horizon)),
             )
-            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_in, token_time
-            )
-            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
-            assert full_attn_mask.shape == (
-                batch_size,
-                suffix_tokens.shape[1],
-                prefix_tokens.shape[1] + suffix_tokens.shape[1],
-            )
-            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+            if state_token is None:
+                suffix_tokens, _, _, adarms_cond = self.embed_suffix(observation, x_in, token_time)
+            else:
+                suffix_tokens, adarms_cond = self._embed_action_suffix(x_in, token_time, state_token=state_token)
 
             (prefix_out, suffix_out), _ = self.PaliGemma.llm(
                 [None, suffix_tokens],
                 mask=full_attn_mask,
-                positions=positions,
+                positions=suffix_positions,
                 kv_cache=kv_cache,
                 adarms_cond=[None, adarms_cond],
             )
@@ -726,5 +764,11 @@ class Pi0(_model.BaseModel):
             # robust to floating-point error
             return time >= -dt / 2
 
-        x_0, _ = jax.lax.while_loop(cond, step, (x_init, 1.0))
+        if isinstance(num_steps, int) and not isinstance(num_steps, bool):
+            x_0 = x_init
+            for step_idx in range(num_steps):
+                time = jnp.asarray(1.0 + step_idx * dt, dtype=jnp.float32)
+                x_0, _ = step((x_0, time))
+        else:
+            x_0, _ = jax.lax.while_loop(cond, step, (x_init, 1.0))
         return x_0

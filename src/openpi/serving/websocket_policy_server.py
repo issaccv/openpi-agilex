@@ -9,6 +9,11 @@ from openpi_client import msgpack_numpy
 import websockets.asyncio.server as _server
 import websockets.frames
 
+try:
+    from openpi_client import image_codec
+except ImportError:  # pragma: no cover - lightweight unit test stubs without image_codec
+    image_codec = None
+
 logger = logging.getLogger(__name__)
 
 
@@ -76,6 +81,9 @@ class WebsocketPolicyServer:
                     executed_steps = 0
                     req_inference_delay = None
                     req_execute_horizon = None
+
+                if image_codec is not None:
+                    obs = image_codec.decompress_obs_images(obs)
 
                 infer_time = time.monotonic()
 

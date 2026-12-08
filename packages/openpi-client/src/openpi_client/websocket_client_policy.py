@@ -1,12 +1,46 @@
 import logging
+import os
 import time
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from typing_extensions import override
 import websockets.sync.client
 
 from openpi_client import base_policy as _base_policy
+from openpi_client import image_codec
 from openpi_client import msgpack_numpy
+
+_DEFAULT_JPEG_QUALITY = 95
+_UNSET: Any = object()
+
+
+def _resolve_jpeg_quality(jpeg_quality: Any) -> Optional[int]:
+    if jpeg_quality is _UNSET:
+        env_val = os.environ.get("OPENPI_JPEG_QUALITY")
+        if env_val is None or env_val.strip() == "":
+            return _DEFAULT_JPEG_QUALITY
+        normalized = env_val.strip().lower()
+        if normalized in ("0", "none", "false", "off"):
+            return None
+        try:
+            parsed = int(normalized)
+        except ValueError as exc:
+            raise ValueError(f"Invalid OPENPI_JPEG_QUALITY value: {env_val!r}") from exc
+        if parsed <= 0:
+            return None
+        if not (1 <= parsed <= 100):
+            raise ValueError(f"OPENPI_JPEG_QUALITY must be 0 or in [1, 100], got {env_val!r}")
+        return parsed
+
+    if jpeg_quality is None:
+        return None
+    if isinstance(jpeg_quality, bool) or not isinstance(jpeg_quality, int):
+        raise ValueError(f"jpeg_quality must be None or an integer, got {jpeg_quality!r}")
+    if jpeg_quality <= 0:
+        return None
+    if not (1 <= jpeg_quality <= 100):
+        raise ValueError(f"jpeg_quality must be None, 0, or in [1, 100], got {jpeg_quality!r}")
+    return jpeg_quality
 
 
 class WebsocketClientPolicy(_base_policy.BasePolicy):
@@ -15,12 +49,19 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
     See WebsocketPolicyServer for a corresponding server implementation.
     """
 
-    def __init__(self, host: str = "0.0.0.0", port: Optional[int] = None, api_key: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: Optional[int] = None,
+        api_key: Optional[str] = None,
+        jpeg_quality: Optional[int] = _UNSET,
+    ) -> None:
         self._uri = f"ws://{host}"
         if port is not None:
             self._uri += f":{port}"
         self._packer = msgpack_numpy.Packer()
         self._api_key = api_key
+        self._jpeg_quality = _resolve_jpeg_quality(jpeg_quality)
         self._ws, self._server_metadata = self._wait_for_server()
 
     def get_server_metadata(self) -> Dict:
@@ -47,7 +88,7 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
 
     @override
     def infer(self, obs: Dict) -> Dict:  # noqa: UP006
-        data = self._packer.pack(obs)
+        data = self._packer.pack(image_codec.compress_obs_images(obs, self._jpeg_quality))
         self._ws.send(data)
         response = self._ws.recv()
         if isinstance(response, str):
@@ -65,7 +106,7 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
     ) -> Dict:  # noqa: UP006
         """Infer with previous action chunk for RTC support."""
         request_data = {
-            "obs": obs,
+            "obs": image_codec.compress_obs_images(obs, self._jpeg_quality),
             "prev_action_chunk": prev_action_chunk,
             "executed_steps": executed_steps,
         }

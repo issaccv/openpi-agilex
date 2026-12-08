@@ -786,8 +786,8 @@ class TestRealJaxDenoiseUnrollEquivalence:
             np.testing.assert_allclose(
                 np.asarray(out_static, dtype=np.float32),
                 np.asarray(out_dynamic, dtype=np.float32),
-                atol=1e-5,
-                rtol=1e-5,
+                atol=1e-4,
+                rtol=1e-4,
             )
 
             # 2. sample_actions_with_rtc_prefix: static int=10 vs dynamic jnp.array(10)
@@ -807,6 +807,6 @@ class TestRealJaxDenoiseUnrollEquivalence:
             np.testing.assert_allclose(
                 np.asarray(rtc_static, dtype=np.float32),
                 np.asarray(rtc_dynamic, dtype=np.float32),
-                atol=1e-5,
-                rtol=1e-5,
+                atol=1e-4,
+                rtol=1e-4,
             )

@@ -726,42 +726,45 @@ class TestRealJaxDenoiseUnrollEquivalence:
         paligemma_cfg = real_gemma.get_config("dummy")
         action_cfg = real_gemma.get_config("dummy")
 
-        # Build a real Pi0 instance using dummy Gemma (avoids allocating 400M SigLIP weights).
-        # Use Pi0.__new__ (not object.__new__) so nnx.Module.__new__ initializes NNX internal state.
-        model = real_pi0.Pi0.__new__(real_pi0.Pi0)
-        model.action_dim = d
-        model.action_horizon = h
-        model.max_token_len = cfg.max_token_len
-        model.pi05 = pi05
-        model.config = cfg
-        model.deterministic = True
-        model.depth_encoder = None
-        model.tactile_encoder = None
-        model.force6d_encoder = None
-
-        llm = nnx_bridge.ToNNX(
-            real_gemma.Module(
-                configs=[paligemma_cfg, action_cfg],
-                embed_dtype="float32",
-                adarms=pi05,
-            )
-        )
-        llm.lazy_init(rngs=rngs, method="init", use_adarms=[False, True] if pi05 else [False, False])
-        model.PaliGemma = nnx.Dict(llm=llm)
-        model.action_in_proj = nnx.Linear(d, action_cfg.width, rngs=rngs)
-        if pi05:
-            model.time_mlp_in = nnx.Linear(action_cfg.width, action_cfg.width, rngs=rngs)
-            model.time_mlp_out = nnx.Linear(action_cfg.width, action_cfg.width, rngs=rngs)
-        else:
-            model.state_proj = nnx.Linear(d, action_cfg.width, rngs=rngs)
-            model.action_time_mlp_in = nnx.Linear(2 * action_cfg.width, action_cfg.width, rngs=rngs)
-            model.action_time_mlp_out = nnx.Linear(action_cfg.width, action_cfg.width, rngs=rngs)
-        model.action_out_proj = nnx.Linear(action_cfg.width, d, rngs=rngs)
-
         prefix_tokens = jax.random.normal(jax.random.key(1), (b, 6, paligemma_cfg.width), dtype=jnp.float32)
         prefix_mask = jnp.array([[True, True, True, True, False, False]], dtype=jnp.bool_)
         prefix_ar_mask = jnp.zeros((6,), dtype=jnp.bool_)
-        model.embed_prefix = lambda obs: (prefix_tokens, prefix_mask, prefix_ar_mask)
+
+        # Subclass Pi0 and instantiate normally so Flax NNX ObjectMeta.__call__ initializes `_object__state`,
+        # while avoiding allocating 400M SigLIP weights in `Pi0.__init__`.
+        class _TinyPi0(real_pi0.Pi0):
+            def __init__(self, config, init_rngs):
+                real_model.BaseModel.__init__(self, config.action_dim, config.action_horizon, config.max_token_len)
+                self.pi05 = config.pi05
+                self.config = config
+                self.deterministic = True
+                self.depth_encoder = None
+                self.tactile_encoder = None
+                self.force6d_encoder = None
+
+                llm = nnx_bridge.ToNNX(
+                    real_gemma.Module(
+                        configs=[paligemma_cfg, action_cfg],
+                        embed_dtype="float32",
+                        adarms=config.pi05,
+                    )
+                )
+                llm.lazy_init(rngs=init_rngs, method="init", use_adarms=[False, True] if config.pi05 else [False, False])
+                self.PaliGemma = nnx.Dict(llm=llm)
+                self.action_in_proj = nnx.Linear(config.action_dim, action_cfg.width, rngs=init_rngs)
+                if config.pi05:
+                    self.time_mlp_in = nnx.Linear(action_cfg.width, action_cfg.width, rngs=init_rngs)
+                    self.time_mlp_out = nnx.Linear(action_cfg.width, action_cfg.width, rngs=init_rngs)
+                else:
+                    self.state_proj = nnx.Linear(config.action_dim, action_cfg.width, rngs=init_rngs)
+                    self.action_time_mlp_in = nnx.Linear(2 * action_cfg.width, action_cfg.width, rngs=init_rngs)
+                    self.action_time_mlp_out = nnx.Linear(action_cfg.width, action_cfg.width, rngs=init_rngs)
+                self.action_out_proj = nnx.Linear(action_cfg.width, config.action_dim, rngs=init_rngs)
+
+            def embed_prefix(self, obs):
+                return prefix_tokens, prefix_mask, prefix_ar_mask
+
+        model = _TinyPi0(cfg, rngs)
 
         obs = real_model.Observation(
             images={},

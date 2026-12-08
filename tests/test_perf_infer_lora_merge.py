@@ -666,6 +666,7 @@ def test_real_jax_gemma_module_lora_merge_equivalence(
     num_kv_heads: int,
     embed_dtype: str,
 ) -> None:
+    import flax.linen as nn  # noqa: PLC0415
     import jax  # noqa: PLC0415
     import jax.numpy as jnp  # noqa: PLC0415
 
@@ -702,7 +703,8 @@ def test_real_jax_gemma_module_lora_merge_equivalence(
     mod_base = gemma.Module(configs=[cfg0_base, cfg1_base], embed_dtype=embed_dtype)
 
     key = jax.random.key(0)
-    variables_lora = mod_lora.init(key, method=mod_lora.init, use_adarms=[False, False])
+    # gemma.Module defines its own `init(self, use_adarms)` method shadowing flax.linen.Module.init.
+    variables_lora = nn.Module.init(mod_lora, key, method=gemma.Module.init, use_adarms=[False, False])
     params_lora = jax.tree.map(lambda x: x.astype(jnp.dtype(embed_dtype)), variables_lora["params"])
 
     merged_params = lora.merge_lora_params(
@@ -718,8 +720,9 @@ def test_real_jax_gemma_module_lora_merge_equivalence(
     positions = jnp.broadcast_to(jnp.arange(t0 + t1, dtype=jnp.int32)[None, :], (b, t0 + t1))
     mask = jnp.ones((b, t0 + t1, t0 + t1), dtype=jnp.bool_)
 
-    out_lora, kv_lora = mod_lora.apply({"params": params_lora}, [x0, x1], positions, mask)
-    out_base, kv_base = mod_base.apply({"params": merged_params}, [x0, x1], positions, mask)
+    with jax.default_matmul_precision("highest"):
+        out_lora, kv_lora = mod_lora.apply({"params": params_lora}, [x0, x1], positions, mask)
+        out_base, kv_base = mod_base.apply({"params": merged_params}, [x0, x1], positions, mask)
 
     atol = 1e-4 if embed_dtype == "float32" else 3e-2
     rtol = 1e-4 if embed_dtype == "float32" else 3e-2

@@ -11,6 +11,7 @@ Follows the repo's dual-mode test pattern:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib.util
 from pathlib import Path
 import sys
@@ -1103,6 +1104,9 @@ class TestRealJaxGradAccumAndRemat:
         train_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(train_mod)
 
+        from openpi.models import model as real_model  # noqa: PLC0415
+        from openpi.shared import array_typing as at  # noqa: PLC0415
+        from openpi.shared import nnx_utils  # noqa: PLC0415
         from openpi.training import utils as training_utils  # noqa: PLC0415
 
         class _TinyNNXModel(nnx.Module):
@@ -1112,14 +1116,14 @@ class TestRealJaxGradAccumAndRemat:
                 self.frozen_bias = nnx.Param(jnp.ones((3,), dtype=jnp.float32) * 0.25)
 
             def compute_loss(self, rng, observation, actions, *, train=True):
-                x = observation["x"]
+                x = observation.state
                 pred = x @ self.w_fp32.value + (x.astype(jnp.bfloat16) @ self.w_bf16.value).astype(jnp.float32)
-                pred = pred + self.frozen_bias.value
-                return jnp.mean((pred - actions) ** 2, axis=-1)
+                pred = pred[:, None, :] + self.frozen_bias.value
+                return jnp.mean((pred - actions) ** 2, axis=(-2, -1))
 
         model = _TinyNNXModel(nnx.Rngs(0))
         model_def, params = nnx.split(model)
-        trainable_filter = nnx.Not(lambda path, _: "frozen_bias" in path)
+        trainable_filter = nnx.Not(nnx_utils.PathRegex(".*frozen_bias.*"))
         tx = optax.sgd(learning_rate=0.1)
 
         def _make_state():
@@ -1133,20 +1137,30 @@ class TestRealJaxGradAccumAndRemat:
                 ema_params=None,
             )
 
+        @dataclasses.dataclass(frozen=True)
+        class _MiniTrainConfig:
+            grad_accum_steps: int
+            trainable_filter: Any
+
         key = jax.random.key(0)
-        obs = {
-            "x": jax.random.normal(jax.random.key(1), (8, 4), dtype=jnp.float32),
-            "optional_none": None,
-        }
-        actions = jax.random.normal(jax.random.key(2), (8, 3), dtype=jnp.float32)
+        obs = real_model.Observation(
+            images={"base_0_rgb": jax.random.normal(jax.random.key(1), (8, 4, 4, 3), dtype=jnp.float32)},
+            image_masks={"base_0_rgb": jnp.ones((8,), dtype=jnp.bool_)},
+            state=jax.random.normal(jax.random.key(2), (8, 4), dtype=jnp.float32),
+        )
+        actions = jax.random.normal(jax.random.key(3), (8, 2, 3), dtype=jnp.float32)
 
-        cfg1 = types.SimpleNamespace(grad_accum_steps=1, trainable_filter=trainable_filter)
-        cfg2 = types.SimpleNamespace(grad_accum_steps=2, trainable_filter=trainable_filter)
-        cfg4 = types.SimpleNamespace(grad_accum_steps=4, trainable_filter=trainable_filter)
+        cfg1 = _MiniTrainConfig(grad_accum_steps=1, trainable_filter=trainable_filter)
+        cfg2 = _MiniTrainConfig(grad_accum_steps=2, trainable_filter=trainable_filter)
+        cfg4 = _MiniTrainConfig(grad_accum_steps=4, trainable_filter=trainable_filter)
 
-        state1, info1 = jax.jit(train_mod.train_step, static_argnums=(0,))(cfg1, key, _make_state(), (obs, actions))
-        state2, info2 = jax.jit(train_mod.train_step, static_argnums=(0,))(cfg2, key, _make_state(), (obs, actions))
-        state4, info4 = jax.jit(train_mod.train_step, static_argnums=(0,))(cfg4, key, _make_state(), (obs, actions))
+        with at.disable_typechecking(), jax.default_matmul_precision("highest"):
+            step1 = jax.jit(functools.partial(train_mod.train_step, cfg1))
+            step2 = jax.jit(functools.partial(train_mod.train_step, cfg2))
+            step4 = jax.jit(functools.partial(train_mod.train_step, cfg4))
+            state1, info1 = step1(key, _make_state(), (obs, actions))
+            state2, info2 = step2(key, _make_state(), (obs, actions))
+            state4, info4 = step4(key, _make_state(), (obs, actions))
 
         for st, info in ((state2, info2), (state4, info4)):
             np.testing.assert_allclose(float(info["loss"]), float(info1["loss"]), atol=1e-5, rtol=1e-5)
@@ -1196,8 +1210,9 @@ class TestRealJaxGradAccumAndRemat:
             out, _ = enc.apply(params, x, deterministic=True)
             return jnp.mean(out**2)
 
-        l1, g1 = jax.value_and_grad(lambda p: _loss(enc_nothing, p))(variables)
-        l2, g2 = jax.value_and_grad(lambda p: _loss(enc_dots, p))(variables)
+        with jax.default_matmul_precision("highest"):
+            l1, g1 = jax.value_and_grad(lambda p: _loss(enc_nothing, p))(variables)
+            l2, g2 = jax.value_and_grad(lambda p: _loss(enc_dots, p))(variables)
         np.testing.assert_allclose(float(l2), float(l1), atol=1e-5, rtol=1e-5)
         for a, b in zip(jax.tree.leaves(g2), jax.tree.leaves(g1), strict=True):
             np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-5, rtol=1e-5)

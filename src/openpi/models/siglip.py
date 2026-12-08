@@ -26,6 +26,22 @@ import numpy as np
 import openpi.training.sharding as sharding
 
 
+def _resolve_remat_policy(remat_policy: str):
+    """Resolves a remat_policy name to a jax.checkpoint_policies callable (or None for 'none')."""
+    if remat_policy == "none":
+        return None
+    if not isinstance(remat_policy, str) or not remat_policy or remat_policy.startswith("_"):
+        raise ValueError(
+            f"Unsupported remat_policy={remat_policy!r}; expected 'none' or a valid jax.checkpoint_policies attribute."
+        )
+    policy = getattr(jax.checkpoint_policies, remat_policy, None)
+    if policy is None or not callable(policy):
+        raise ValueError(
+            f"Unsupported remat_policy={remat_policy!r}; expected 'none' or a valid jax.checkpoint_policies attribute."
+        )
+    return policy
+
+
 def _cudnn_max_head_dim() -> int:
     """Returns cuDNN FlashAttention max supported head_dim (256 on Hopper SM 9.0+, 128 on Ampere/earlier)."""
     try:
@@ -203,13 +219,14 @@ class Encoder(nn.Module):
     @nn.compact
     def __call__(self, x, deterministic=True):  # noqa: FBT002
         out = {}
+        remat_policy = _resolve_remat_policy(self.remat_policy)
 
         if self.scan:
             block = nn.remat(
                 Encoder1DBlock,
                 prevent_cse=False,
                 static_argnums=(2,),  # 0=self, 2=deterministic
-                policy=getattr(jax.checkpoint_policies, self.remat_policy, None),
+                policy=remat_policy,
             )
             x, scan_out = nn.scan(
                 block,

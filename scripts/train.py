@@ -154,9 +154,57 @@ def train_step(
     train_rng = jax.random.fold_in(rng, state.step)
     observation, actions = batch
 
-    # Filter out frozen params.
-    diff_state = nnx.DiffState(0, config.trainable_filter)
-    loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, observation, actions)
+    if config.grad_accum_steps == 1:
+        # Filter out frozen params.
+        diff_state = nnx.DiffState(0, config.trainable_filter)
+        loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, observation, actions)
+    else:
+        # Split the NNX module into immutable graphdef + trainable/frozen states so
+        # pure `jax.value_and_grad` runs cleanly inside `jax.lax.scan` without NNX
+        # tracer/state-mutation issues.
+        graphdef, trainable_params, frozen_params = nnx.split(model, config.trainable_filter, ...)
+
+        def micro_loss_fn(
+            trainable: nnx.State,
+            micro_rng: at.KeyArrayLike,
+            micro_observation: _model.Observation,
+            micro_actions: _model.Actions,
+        ) -> at.Array:
+            micro_model = nnx.merge(graphdef, trainable, frozen_params)
+            return loss_fn(micro_model, micro_rng, micro_observation, micro_actions)
+
+        value_and_grad_fn = jax.value_and_grad(micro_loss_fn)
+
+        # Reshape every array leaf in `(observation, actions)` from `(B, ...)` to
+        # `(grad_accum_steps, B // grad_accum_steps, ...)`. Optional `None` fields on
+        # `Observation` are empty pytree nodes and are left untouched by `jax.tree.map`.
+        micro_batches = jax.tree.map(
+            lambda x: jnp.reshape(x, (config.grad_accum_steps, -1, *x.shape[1:])),
+            (observation, actions),
+        )
+        micro_rngs = jax.random.split(train_rng, config.grad_accum_steps)
+
+        init_loss = jnp.zeros((), dtype=jnp.float32)
+        init_grads = jax.tree.map(jnp.zeros_like, trainable_params)
+
+        def accum_step(carry, xs):
+            loss_accum, grads_accum = carry
+            micro_rng, (micro_obs, micro_actions) = xs
+            micro_loss, micro_grads = value_and_grad_fn(trainable_params, micro_rng, micro_obs, micro_actions)
+            loss_accum = loss_accum + micro_loss.astype(jnp.float32)
+            grads_accum = jax.tree.map(jnp.add, grads_accum, micro_grads)
+            return (loss_accum, grads_accum), None
+
+        (loss_accum, grads_accum), _ = jax.lax.scan(
+            accum_step,
+            (init_loss, init_grads),
+            (micro_rngs, micro_batches),
+        )
+        loss = loss_accum / config.grad_accum_steps
+        grads = jax.tree.map(
+            lambda g: g / jnp.asarray(config.grad_accum_steps, dtype=g.dtype),
+            grads_accum,
+        )
 
     params = state.params.filter(config.trainable_filter)
     updates, new_opt_state = state.tx.update(grads, state.opt_state, params)
@@ -213,9 +261,10 @@ def main(config: _config.TrainConfig):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
 
-    if config.batch_size % jax.device_count() != 0:
+    if config.batch_size % (jax.device_count() * config.grad_accum_steps) != 0:
         raise ValueError(
-            f"Batch size {config.batch_size} must be divisible by the number of devices {jax.device_count()}."
+            f"Batch size {config.batch_size} must be divisible by "
+            f"device_count ({jax.device_count()}) * grad_accum_steps ({config.grad_accum_steps})."
         )
 
     jax.config.update("jax_compilation_cache_dir", str(epath.Path("~/.cache/jax").expanduser()))

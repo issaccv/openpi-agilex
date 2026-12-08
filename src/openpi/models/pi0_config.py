@@ -62,11 +62,30 @@ class Pi0Config(_model.BaseModelConfig):
     # (not raw radians). Recommended range if enabled for PD tracking gap: 0.02 - 0.05.
     rtc_prefix_noise_std: float = 0.0
 
+    # Activation checkpointing (rematerialization) policy for Gemma and SigLIP transformer blocks.
+    # Valid values: "none" or any callable attribute of jax.checkpoint_policies
+    # (e.g. "nothing_saveable", "dots_with_no_batch_dims_saveable").
+    remat_policy: str = "nothing_saveable"
+
     def __post_init__(self):
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
             object.__setattr__(self, "discrete_state_input", self.pi05)
+        if not isinstance(self.remat_policy, str) or not self.remat_policy or self.remat_policy.startswith("_"):
+            raise ValueError(
+                f"Unsupported remat_policy={self.remat_policy!r}; "
+                "expected 'none' or a valid jax.checkpoint_policies attribute."
+            )
+        if self.remat_policy != "none":
+            policies = getattr(jax, "checkpoint_policies", None)
+            if policies is not None:
+                policy = getattr(policies, self.remat_policy, None)
+                if policy is None or not callable(policy):
+                    raise ValueError(
+                        f"Unsupported remat_policy={self.remat_policy!r}; "
+                        "expected 'none' or a valid jax.checkpoint_policies attribute."
+                    )
         if self.rtc_training:
             if not (1 <= self.rtc_max_delay < self.action_horizon):
                 raise ValueError(

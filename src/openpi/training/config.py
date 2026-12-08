@@ -603,6 +603,11 @@ class TrainConfig:
     seed: int = 42
     # Global batch size.
     batch_size: int = 32
+    # Number of micro-batches to accumulate gradients over before each optimizer update.
+    # When > 1, each step processes `grad_accum_steps` sequential micro-batches of size
+    # `batch_size // grad_accum_steps` via `jax.lax.scan`, keeping the effective batch size
+    # equal to `batch_size` while reducing peak activation memory.
+    grad_accum_steps: int = 1
     # Number of workers to use for the data loader. Increasing this number will speed up data loading but
     # will increase memory and CPU usage.
     num_workers: int = 2
@@ -653,6 +658,12 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.grad_accum_steps < 1:
+            raise ValueError(f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}.")
+        if self.batch_size % self.grad_accum_steps != 0:
+            raise ValueError(
+                f"batch_size ({self.batch_size}) must be divisible by grad_accum_steps ({self.grad_accum_steps})."
+            )
 
 
 # Use `get_config` if you need to get a config by name in your code.
@@ -1215,6 +1226,7 @@ _CONFIGS = [
             pi05=True,
             paligemma_variant="gemma_2b_lora",
             action_expert_variant="gemma_300m",
+            remat_policy="dots_with_no_batch_dims_saveable",
             rtc_training=True,
             rtc_max_delay=10,
             rtc_zero_delay_prob=0.25,
@@ -1262,6 +1274,7 @@ _CONFIGS = [
         ),
         ema_decay=None,
         batch_size=16,
+        grad_accum_steps=2,
         num_workers=4,
         num_train_steps=15_000,
         save_interval=3_000,

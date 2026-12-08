@@ -352,6 +352,7 @@ class Module(nn.Module):
     dropout: float = 0.0
     dropout_bdims: tuple[int, ...] = ()  # Every float is dropped independently.
     adarms: bool = False
+    remat_policy: str = "nothing_saveable"
 
     def setup(self):
         # all experts must have the same depth
@@ -366,7 +367,7 @@ class Module(nn.Module):
             Block,
             prevent_cse=False,
             static_argnums=(5,),  # 0=self, 6=deterministic
-            policy=jax.checkpoint_policies.nothing_saveable,
+            policy=resolve_remat_policy(self.remat_policy),
         )
         self.layers = nn.scan(
             block_cls,
@@ -425,6 +426,22 @@ class Module(nn.Module):
             jnp.zeros((1, len(self.configs), len(self.configs)), dtype=bool),
             adarms_cond=[jnp.zeros((1, c.width)) if u else None for u, c in zip(use_adarms, self.configs, strict=True)],
         )
+
+
+def resolve_remat_policy(remat_policy: str):
+    """Resolves a remat_policy name to a jax.checkpoint_policies callable (or None for 'none')."""
+    if remat_policy == "none":
+        return None
+    if not isinstance(remat_policy, str) or not remat_policy or remat_policy.startswith("_"):
+        raise ValueError(
+            f"Unsupported remat_policy={remat_policy!r}; expected 'none' or a valid jax.checkpoint_policies attribute."
+        )
+    policy = getattr(jax.checkpoint_policies, remat_policy, None)
+    if policy is None or not callable(policy):
+        raise ValueError(
+            f"Unsupported remat_policy={remat_policy!r}; expected 'none' or a valid jax.checkpoint_policies attribute."
+        )
+    return policy
 
 
 def _cudnn_max_head_dim() -> int:

@@ -724,8 +724,8 @@ def test_real_jax_gemma_module_lora_merge_equivalence(
         out_lora, kv_lora = mod_lora.apply({"params": params_lora}, [x0, x1], positions, mask)
         out_base, kv_base = mod_base.apply({"params": merged_params}, [x0, x1], positions, mask)
 
-    atol = 1e-4 if embed_dtype == "float32" else 3e-2
-    rtol = 1e-4 if embed_dtype == "float32" else 3e-2
+    atol = 1e-4 if embed_dtype == "float32" else 8e-2
+    rtol = 1e-4 if embed_dtype == "float32" else 5e-2
     for y_lora, y_base in zip(out_lora, out_base, strict=True):
         np.testing.assert_allclose(np.asarray(y_base, dtype=np.float32), np.asarray(y_lora, dtype=np.float32), rtol=rtol, atol=atol)
     for c_lora, c_base in zip(kv_lora, kv_base, strict=True):

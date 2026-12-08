@@ -767,8 +767,8 @@ class TestRealJaxDenoiseUnrollEquivalence:
         model = _TinyPi0(cfg, rngs)
 
         obs = real_model.Observation(
-            images={},
-            image_masks={},
+            images={k: jnp.zeros((b, 224, 224, 3), dtype=jnp.float32) for k in real_model.IMAGE_KEYS},
+            image_masks={k: jnp.ones((b,), dtype=jnp.bool_) for k in real_model.IMAGE_KEYS},
             state=jax.random.normal(jax.random.key(2), (b, d), dtype=jnp.float32),
             tokenized_prompt=jnp.zeros((b, 8), dtype=jnp.int32),
             tokenized_prompt_mask=jnp.ones((b, 8), dtype=jnp.bool_),

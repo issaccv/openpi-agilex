@@ -164,11 +164,11 @@ class Policy(BasePolicy):
             "state": inputs["state"],
             "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
         }
-        model_time = time.monotonic() - start_time
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
         else:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
+        model_time = time.monotonic() - start_time
 
         outputs = self._output_transform(outputs)
         outputs["policy_timing"] = {
@@ -266,18 +266,21 @@ class Policy(BasePolicy):
                 jnp.asarray(max_guidance_weight, dtype=jnp.float32),
                 **rtc_sample_kwargs,
             )
-            if jnp.any(jnp.isnan(actions)):
+            actions_np = np.asarray(actions)
+            if np.isnan(actions_np).any():
                 logging.warning("RTC guidance produced NaN actions; falling back to standard inference")
                 actions = self._sample_actions(sample_rng, observation, **self._sample_kwargs)
+                actions_np = np.asarray(actions)
         except Exception as e:
             logging.warning("RTC guidance failed (%s); falling back to standard inference", e)
             actions = self._sample_actions(sample_rng, observation, **self._sample_kwargs)
+            actions_np = np.asarray(actions)
 
         model_time = time.monotonic() - start_time
         outputs = {
             "state_original": inputs["state_original"] if inputs.get("state_original") is not None else inputs["state"],
             "state": inputs["state"],
-            "actions": actions,
+            "actions": actions_np,
         }
         # Unbatch and convert to np.ndarray.
         outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
@@ -342,18 +345,21 @@ class Policy(BasePolicy):
                 jnp.asarray(effective_delay, dtype=jnp.int32),
                 **rtc_sample_kwargs,
             )
-            if jnp.any(jnp.isnan(actions)):
+            actions_np = np.asarray(actions)
+            if np.isnan(actions_np).any():
                 logging.warning("RTC prefix inference produced NaN actions; falling back to standard inference")
                 actions = self._sample_actions(sample_rng, observation, **self._sample_kwargs)
+                actions_np = np.asarray(actions)
         except Exception as e:
             logging.warning("RTC prefix inference failed (%s); falling back to standard inference", e)
             actions = self._sample_actions(sample_rng, observation, **self._sample_kwargs)
+            actions_np = np.asarray(actions)
 
         model_time = time.monotonic() - start_time
         outputs = {
             "state_original": inputs["state_original"] if inputs.get("state_original") is not None else inputs["state"],
             "state": inputs["state"],
-            "actions": actions,
+            "actions": actions_np,
         }
         outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
         outputs = self._output_transform(outputs)

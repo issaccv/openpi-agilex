@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 import os
 import pathlib
@@ -5,6 +6,7 @@ from typing import Any
 
 import jax.numpy as jnp
 
+import openpi.models.lora as _lora
 import openpi.models.model as _model
 import openpi.policies.policy as _policy
 import openpi.shared.download as download
@@ -22,6 +24,7 @@ def create_trained_policy(
     default_prompt: str | None = None,
     norm_stats: dict[str, transforms.NormStats] | None = None,
     pytorch_device: str | None = None,
+    merge_lora: bool = True,
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
 
@@ -37,6 +40,8 @@ def create_trained_policy(
             from the checkpoint directory.
         pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda", "cuda:0").
                       If None and is_pytorch=True, will use "cuda" if available, otherwise "cpu".
+        merge_lora: If True (default) and the JAX model uses LoRA variants, offline-merge LoRA
+            adapter weights into base weights at load time and instantiate the non-LoRA model.
 
     Note:
         The function automatically detects whether the model is PyTorch-based by checking for the
@@ -54,7 +59,27 @@ def create_trained_policy(
         model = train_config.model.load_pytorch(train_config, weight_path)
         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     else:
-        model = train_config.model.load(_model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16))
+        params = _model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16)
+        model_config = train_config.model
+        paligemma_variant = getattr(model_config, "paligemma_variant", None)
+        action_expert_variant = getattr(model_config, "action_expert_variant", None)
+        if merge_lora and (_lora.is_lora_variant(paligemma_variant) or _lora.is_lora_variant(action_expert_variant)):
+            params = _lora.merge_lora_params(
+                params,
+                paligemma_variant=paligemma_variant,
+                action_expert_variant=action_expert_variant,
+            )
+            replace_kwargs: dict[str, Any] = {}
+            if _lora.is_lora_variant(paligemma_variant):
+                replace_kwargs["paligemma_variant"] = _lora.unlora_variant(paligemma_variant)
+            if _lora.is_lora_variant(action_expert_variant):
+                replace_kwargs["action_expert_variant"] = _lora.unlora_variant(action_expert_variant)
+            model_config = dataclasses.replace(model_config, **replace_kwargs)
+            logging.info(
+                "Merged LoRA weights into base model for inference (%s).",
+                ", ".join(f"{k}={v!r}" for k, v in replace_kwargs.items()),
+            )
+        model = model_config.load(params)
     data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
     if norm_stats is None:
         # We are loading the norm stats from the checkpoint instead of the config assets dir to make sure
@@ -66,7 +91,7 @@ def create_trained_policy(
     # Determine the device to use for PyTorch models
     if is_pytorch and pytorch_device is None:
         try:
-            import torch
+            import torch  # noqa: PLC0415
 
             pytorch_device = "cuda" if torch.cuda.is_available() else "cpu"
         except ImportError:

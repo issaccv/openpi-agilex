@@ -1302,7 +1302,6 @@ class RosOperator(Node):
                     if self.args.use_robot_base > 1:
                         action_robot_base = raw_action[:self.args.robot_base_dim]
                         self.robot_base_vel_ctrl(action_robot_base)
-                    print("t:", t)
                     t += 1
                 if self.args.dry_run:
                     if self.args.use_rtc_guidance:

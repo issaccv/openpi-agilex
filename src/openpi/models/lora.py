@@ -5,6 +5,7 @@ from typing import Any
 
 import flax.linen as nn
 import flax.struct as struct
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -198,6 +199,13 @@ def _is_numpy_triplet(w: Any, w_a: Any, w_b: Any) -> bool:
     return isinstance(w, np.ndarray) and isinstance(w_a, np.ndarray) and isinstance(w_b, np.ndarray)
 
 
+def _jnp_merge_einsum(subscripts: str, *operands: Any) -> Any:
+    precision = getattr(getattr(getattr(jax, "lax", None), "Precision", None), "HIGHEST", None)
+    if precision is not None:
+        return jnp.einsum(subscripts, *operands, precision=precision)
+    return jnp.einsum(subscripts, *operands)
+
+
 def _merge_weight(w: Any, w_a: Any, w_b: Any, *, scale: float = 1.0) -> Any:
     """Merges LoRA factors (..., I, R) and (..., R, O) into base weight (..., I, O) in float32."""
     orig_dtype = w.dtype
@@ -206,7 +214,7 @@ def _merge_weight(w: Any, w_a: Any, w_b: Any, *, scale: float = 1.0) -> Any:
         if scale != 1.0:
             delta = delta * scale
         return (w.astype(np.float32) + delta).astype(orig_dtype)
-    delta = jnp.einsum("...ir,...ro->...io", w_a.astype(jnp.float32), w_b.astype(jnp.float32))
+    delta = _jnp_merge_einsum("...ir,...ro->...io", w_a.astype(jnp.float32), w_b.astype(jnp.float32))
     if scale != 1.0:
         delta = delta * scale
     return (w.astype(jnp.float32) + delta).astype(orig_dtype)
@@ -229,7 +237,7 @@ def _merge_attn_vec_weight(w: Any, w_a: Any, w_b: Any, *, scale: float = 1.0) ->
             delta = delta * scale
         return (w.astype(np.float32) + delta).astype(orig_dtype)
     w_b_sum = jnp.sum(w_b.astype(jnp.float32), axis=-3)
-    delta = jnp.einsum("...nhr,...rd->...nhd", w_a.astype(jnp.float32), w_b_sum)
+    delta = _jnp_merge_einsum("...nhr,...rd->...nhd", w_a.astype(jnp.float32), w_b_sum)
     if scale != 1.0:
         delta = delta * scale
     return (w.astype(jnp.float32) + delta).astype(orig_dtype)
